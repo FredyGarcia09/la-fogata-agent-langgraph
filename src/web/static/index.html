@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Pizzería La Fogata — Atención y Pedidos</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.9/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.13.2/font/bootstrap-icons.min.css" rel="stylesheet">
+  <link href="https://cdn.datatables.net/3.1.8/css/dataTables.bootstrap5.min.css" rel="stylesheet">
+  <link href="https://cdn.datatables.net/buttons/4.1.4/css/buttons.bootstrap5.min.css" rel="stylesheet">
+  <link href="/static/styles.css" rel="stylesheet">
+</head>
+<body>
+  <nav class="navbar navbar-expand-lg navbar-dark fogata-navbar shadow-sm">
+    <div class="container">
+      <a class="navbar-brand fw-bold d-flex align-items-center gap-2" href="#">
+        <i class="bi bi-fire text-warning"></i>
+        <span>Pizzería La Fogata</span>
+      </a>
+      <span class="badge text-bg-light text-dark">Uriangato, Gto. · Horno a la leña</span>
+    </div>
+  </nav>
+
+  <main class="container py-4">
+    <ul class="nav nav-pills mb-4 gap-2" id="pestanasPrincipal" role="tablist">
+      <li class="nav-item" role="presentation">
+        <button class="nav-link active" id="tab-chat-btn" data-bs-toggle="pill" data-bs-target="#panel-chat" type="button" role="tab">
+          <i class="bi bi-chat-dots me-1"></i> Atención al cliente
+        </button>
+      </li>
+      <li class="nav-item" role="presentation">
+        <button class="nav-link" id="tab-pedidos-btn" data-bs-toggle="pill" data-bs-target="#panel-pedidos" type="button" role="tab">
+          <i class="bi bi-receipt me-1"></i> Pedidos y aprobaciones
+          <span class="badge rounded-pill text-bg-warning ms-1 d-none" id="badge-pendientes">0</span>
+        </button>
+      </li>
+    </ul>
+
+    <div class="tab-content">
+      <section class="tab-pane fade show active" id="panel-chat" role="tabpanel">
+        <div class="row g-4">
+          <div class="col-lg-3">
+            <div class="card shadow-sm h-100">
+              <div class="card-header bg-white d-flex justify-content-between align-items-center">
+                <span class="fw-semibold">Conversaciones</span>
+                <button class="btn btn-sm btn-fogata" id="btn-nuevo-hilo" type="button">
+                  <i class="bi bi-plus-lg"></i> Nueva
+                </button>
+              </div>
+              <div class="card-body p-2">
+                <div class="mb-3 px-2 pt-1">
+                  <label class="form-label small text-muted mb-1" for="input-cliente">Tu nombre o referencia</label>
+                  <input type="text" class="form-control form-control-sm" id="input-cliente" value="Cliente frecuente" maxlength="60">
+                </div>
+                <div class="list-group list-group-flush" id="lista-hilos">
+                  <div class="text-muted small p-3 text-center">Sin conversaciones previas</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="col-lg-9">
+            <div class="card shadow-sm">
+              <div class="card-header bg-white d-flex flex-wrap justify-content-between align-items-center gap-2">
+                <div>
+                  <h5 class="mb-0 fw-semibold">Asistente de pedidos</h5>
+                  <small class="text-muted">Consulta el menú, tiempos de entrega y registra tu orden</small>
+                </div>
+                <span class="badge text-bg-warning d-none" id="alerta-aprobacion">
+                  <i class="bi bi-hourglass-split me-1"></i> Pedido en espera de aprobación
+                </span>
+              </div>
+              <div class="card-body chat-mensajes" id="chat-mensajes">
+                <div class="mensaje-asistente mb-3">
+                  <div class="burbuja">
+                    ¡Bienvenido a <strong>Pizzería La Fogata</strong>! Puedo mostrarte nuestro menú, estimar el tiempo de entrega según el clima y tomar tu pedido para revisión en sucursal.
+                  </div>
+                </div>
+              </div>
+              <div class="card-footer bg-white">
+                <form id="form-chat" class="d-flex gap-2">
+                  <input type="text" class="form-control" id="input-mensaje" placeholder="Escribe tu mensaje aquí..." autocomplete="off">
+                  <button class="btn btn-fogata px-4" type="submit" id="btn-enviar">
+                    <i class="bi bi-send me-1"></i> Enviar
+                  </button>
+                </form>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="tab-pane fade" id="panel-pedidos" role="tabpanel">
+        <div class="card shadow-sm">
+          <div class="card-header bg-white d-flex justify-content-between align-items-center">
+            <div>
+              <h5 class="mb-0 fw-semibold">Pedidos y aprobaciones</h5>
+              <small class="text-muted">Revisa las órdenes pendientes antes de pasarlas a cocina</small>
+            </div>
+            <button class="btn btn-outline-secondary btn-sm" id="btn-refrescar-pedidos" type="button">
+              <i class="bi bi-arrow-clockwise me-1"></i> Actualizar
+            </button>
+          </div>
+          <div class="card-body">
+            <div class="table-responsive">
+              <table id="tabla-pedidos" class="table table-hover align-middle w-100">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Cliente</th>
+                    <th>Entrega</th>
+                    <th>Total</th>
+                    <th>Estado</th>
+                    <th>Fecha</th>
+                    <th>Acciones</th>
+                  </tr>
+                </thead>
+                <tbody></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div class="modal fade" id="modalDetallePedido" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-lg">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title" id="modal-pedido-titulo">Detalle del pedido</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Cerrar"></button>
+        </div>
+        <div class="modal-body" id="modal-pedido-cuerpo"></div>
+        <div class="modal-footer">
+          <input type="text" class="form-control form-control-sm me-auto w-50" id="input-motivo-decision" placeholder="Nota o motivo opcional...">
+          <button type="button" class="btn btn-outline-danger" id="btn-modal-rechazar">
+            <i class="bi bi-x-circle me-1"></i> Rechazar
+          </button>
+          <button type="button" class="btn btn-success" id="btn-modal-aprobar">
+            <i class="bi bi-check-circle me-1"></i> Aprobar pedido
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container position-fixed bottom-0 end-0 p-3" id="contenedor-toasts"></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.9/dist/js/bootstrap.bundle.min.js"></script>
+  <script src="https://cdn.datatables.net/3.1.8/js/dataTables.min.js"></script>
+  <script src="https://cdn.datatables.net/3.1.8/js/dataTables.bootstrap5.min.js"></script>
+  <script src="https://cdn.datatables.net/buttons/4.1.4/js/dataTables.buttons.min.js"></script>
+  <script src="https://cdn.datatables.net/buttons/4.1.4/js/buttons.bootstrap5.min.js"></script>
+  <script src="https://cdn.datatables.net/buttons/4.1.4/js/buttons.html5.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>

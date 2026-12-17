@@ -1,0 +1,128 @@
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from src.config import Settings, cargar_settings
+from src.grafo.agente import ServicioAgenteFogata
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+NOMBRES_ACCIONES = {
+    "consultar_menu": "Menú consultado",
+    "calcular_total_pedido": "Total calculado",
+    "registrar_pedido_pendiente": "Pedido registrado",
+    "consultar_mis_pedidos": "Historial revisado",
+    "consultar_politicas_faq": "Políticas consultadas",
+    "consultar_clima_entrega": "Clima y entrega",
+    "guardar_preferencia_cliente": "Preferencia guardada",
+    "consultar_preferencias_cliente": "Preferencias revisadas",
+}
+
+
+class SolicitudChat(BaseModel):
+    mensaje: str = Field(..., min_length=0, max_length=2000)
+    thread_id: str = Field(default="web-default", min_length=1, max_length=80)
+    cliente_id: str = Field(default="cliente-web", min_length=1, max_length=80)
+
+
+class SolicitudDecisionPedido(BaseModel):
+    motivo: str = Field(default="", max_length=300)
+
+
+def crear_app(
+    settings: Settings | None = None,
+    servicio: ServicioAgenteFogata | None = None,
+) -> FastAPI:
+    cfg = settings or cargar_settings()
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        if app.state.servicio is None:
+            app.state.servicio = ServicioAgenteFogata(cfg)
+        try:
+            yield
+        finally:
+            if app.state.servicio is not None:
+                app.state.servicio.cerrar()
+
+    app = FastAPI(title="Pizzería La Fogata", lifespan=lifespan)
+    app.state.settings = cfg
+    app.state.servicio = servicio
+
+    def obtener_servicio() -> ServicioAgenteFogata:
+        if app.state.servicio is None:
+            app.state.servicio = ServicioAgenteFogata(cfg)
+        return app.state.servicio
+
+    app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/")
+    def inicio() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/salud")
+    def salud() -> dict[str, Any]:
+        return {"ok": True, "negocio": "Pizzería La Fogata"}
+
+    @app.post("/api/chat")
+    def chat(body: SolicitudChat) -> dict[str, Any]:
+        srv = obtener_servicio()
+        res = srv.procesar_mensaje(
+            body.mensaje,
+            thread_id=body.thread_id,
+            cliente_id=body.cliente_id,
+        )
+        acciones = [NOMBRES_ACCIONES.get(t, "Consulta realizada") for t in res.get("herramientas_usadas", [])]
+        res["acciones_amigables"] = list(dict.fromkeys(acciones))
+        return res
+
+    @app.get("/api/hilos")
+    def listar_hilos() -> dict[str, Any]:
+        srv = obtener_servicio()
+        return {"hilos": srv.listar_hilos()}
+
+    @app.get("/api/hilos/{thread_id}/mensajes")
+    def mensajes_hilo(thread_id: str) -> dict[str, Any]:
+        srv = obtener_servicio()
+        return {"thread_id": thread_id, "mensajes": srv.obtener_historial_hilo(thread_id)}
+
+    @app.get("/api/pedidos")
+    def listar_pedidos(estado: str | None = None) -> dict[str, Any]:
+        srv = obtener_servicio()
+        return {"pedidos": srv.bd.listar_pedidos(estado=estado)}
+
+    @app.get("/api/pedidos/{pedido_id}")
+    def obtener_pedido(pedido_id: int) -> dict[str, Any]:
+        srv = obtener_servicio()
+        pedido = srv.bd.obtener_pedido(pedido_id)
+        if not pedido:
+            raise HTTPException(status_code=404, detail="Pedido no encontrado")
+        return {"pedido": pedido}
+
+    @app.post("/api/pedidos/{pedido_id}/aprobar")
+    def aprobar_pedido(pedido_id: int, body: SolicitudDecisionPedido | None = None) -> dict[str, Any]:
+        srv = obtener_servicio()
+        motivo = body.motivo if body else ""
+        res = srv.reanudar_aprobacion(pedido_id=pedido_id, aprobado=True, motivo=motivo)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("error", "No se pudo aprobar"))
+        return res
+
+    @app.post("/api/pedidos/{pedido_id}/rechazar")
+    def rechazar_pedido(pedido_id: int, body: SolicitudDecisionPedido | None = None) -> dict[str, Any]:
+        srv = obtener_servicio()
+        motivo = body.motivo if body else ""
+        res = srv.reanudar_aprobacion(pedido_id=pedido_id, aprobado=False, motivo=motivo)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("error", "No se pudo rechazar"))
+        return res
+
+    return app
+
+
+app = crear_app()

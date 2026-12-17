@@ -1,0 +1,79 @@
+:root {
+  --fogata-rojo: #8b1e1e;
+  --fogata-rojo-oscuro: #681313;
+  --fogata-crema: #faf6f2;
+  --fogata-borde: #eadfd6;
+}
+
+body {
+  background-color: var(--fogata-crema);
+  color: #2b211f;
+}
+
+.fogata-navbar {
+  background: linear-gradient(90deg, var(--fogata-rojo-oscuro), var(--fogata-rojo));
+}
+
+.nav-pills .nav-link {
+  color: var(--fogata-rojo-oscuro);
+  background-color: #ffffff;
+  border: 1px solid var(--fogata-borde);
+}
+
+.nav-pills .nav-link.active {
+  background-color: var(--fogata-rojo);
+  border-color: var(--fogata-rojo);
+  color: #ffffff;
+}
+
+.btn-fogata {
+  background-color: var(--fogata-rojo);
+  border-color: var(--fogata-rojo);
+  color: #ffffff;
+}
+
+.btn-fogata:hover {
+  background-color: var(--fogata-rojo-oscuro);
+  border-color: var(--fogata-rojo-oscuro);
+  color: #ffffff;
+}
+
+.chat-mensajes {
+  height: 430px;
+  overflow-y: auto;
+  background-color: #fffdfb;
+}
+
+.mensaje-usuario {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.mensaje-usuario .burbuja {
+  background-color: var(--fogata-rojo);
+  color: #ffffff;
+  border-radius: 14px 14px 2px 14px;
+  padding: 0.7rem 1rem;
+  max-width: 78%;
+}
+
+.mensaje-asistente {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.mensaje-asistente .burbuja {
+  background-color: #f3ebe4;
+  color: #2b211f;
+  border-radius: 14px 14px 14px 2px;
+  padding: 0.7rem 1rem;
+  max-width: 82%;
+  white-space: pre-wrap;
+}
+
+.hilo-item.active {
+  background-color: #f8e9e6;
+  border-color: var(--fogata-rojo);
+  color: var(--fogata-rojo-oscuro);
+}
