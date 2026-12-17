@@ -1,0 +1,112 @@
+import json
+from dataclasses import dataclass
+
+from src.herramientas.clima_mcp import consultar_clima_uriangato, calcular_estimacion_entrega
+
+
+@dataclass
+class HerramientaMCPFalsa:
+    name: str
+    payload: dict
+
+    async def ainvoke(self, args):
+        return json.dumps(self.payload)
+
+
+class ClienteMCPFalso:
+    def __init__(self, payload_ubicacion=None, payload_clima=None, error=None):
+        self.payload_ubicacion = payload_ubicacion or {
+            "results": [{"name": "Uriangato", "latitude": 20.1419, "longitude": -101.1794}]
+        }
+        self.payload_clima = payload_clima or {
+            "current": {"temperature_2m": 22.5, "precipitation": 0.0, "weather_code": 0, "wind_speed_10m": 8.0}
+        }
+        self.error = error
+
+    async def get_tools(self):
+        if self.error:
+            raise self.error
+        return [
+            HerramientaMCPFalsa("openmeteo_search_locations", self.payload_ubicacion),
+            HerramientaMCPFalsa("openmeteo_get_forecast", self.payload_clima),
+        ]
+
+
+def test_calculo_estimacion_despejado_vs_lluvia():
+    min_desp, cond_desp = calcular_estimacion_entrega(weather_code=0, precipitation=0.0, wind_speed=10.0)
+    assert min_desp == 30
+    assert "despejado" in cond_desp.lower() or "normal" in cond_desp.lower()
+
+    min_lluvia, cond_lluvia = calcular_estimacion_entrega(weather_code=63, precipitation=3.2, wind_speed=15.0)
+    assert min_lluvia == 45
+    assert "lluvia" in cond_lluvia.lower() or "adversa" in cond_lluvia.lower()
+
+
+def test_clima_mcp_primario_despejado(settings_prueba):
+    def factory(urls):
+        return ClienteMCPFalso()
+
+    res = consultar_clima_uriangato(settings_prueba, client_factory=factory)
+    assert res["ok"] is True
+    assert res["degradado"] is False
+    assert res["minutos_estimados"] == 30
+    assert res["fuente"] == "primario"
+
+
+def test_clima_mcp_fallback_a_respaldo_con_lluvia(settings_prueba):
+    llamadas = []
+
+    def factory(url):
+        llamadas.append(url)
+        if url == settings_prueba.mcp_weather_url:
+            return ClienteMCPFalso(error=TimeoutError("Timeout primario"))
+        return ClienteMCPFalso(
+            payload_clima={
+                "current": {"temperature_2m": 17.0, "precipitation": 4.5, "weather_code": 65, "wind_speed_10m": 20.0}
+            }
+        )
+
+    res = consultar_clima_uriangato(settings_prueba, client_factory=factory)
+    assert len(llamadas) == 2
+    assert res["ok"] is True
+    assert res["degradado"] is False
+    assert res["minutos_estimados"] == 45
+    assert res["fuente"] == "respaldo"
+
+
+def test_clima_mcp_ambos_caidos_degradado(settings_prueba):
+    def factory(url):
+        return ClienteMCPFalso(error=RuntimeError("Servicio caído"))
+
+    res = consultar_clima_uriangato(settings_prueba, client_factory=factory)
+    assert res["ok"] is False
+    assert res["degradado"] is True
+    assert res["minutos_estimados"] == 30
+    assert "30 a 45 minutos" in res["mensaje"]
+
+
+def test_clima_mcp_formato_markdown_real(settings_prueba):
+    class ToolMd:
+        def __init__(self, name, texto):
+            self.name = name
+            self.texto = texto
+
+        async def ainvoke(self, args):
+            return [{"type": "text", "text": self.texto}]
+
+    class ClienteMd:
+        async def get_tools(self):
+            return [
+                ToolMd("openmeteo_search_locations", "**Uriangato** (MX) — 20.14162, -101.17875"),
+                ToolMd(
+                    "openmeteo_get_forecast",
+                    "temperature_2m: 13.4 | precipitation: 0 | weather_code: 3 | wind_speed_10m: 4.3",
+                ),
+            ]
+
+    res = consultar_clima_uriangato(settings_prueba, client_factory=lambda _: ClienteMd())
+    assert res["ok"] is True
+    assert res["latitud"] == 20.14162
+    assert res["temperatura_c"] == 13.4
+    assert res["weather_code"] == 3
+    assert res["minutos_estimados"] == 30

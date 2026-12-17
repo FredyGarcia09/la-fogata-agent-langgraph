@@ -1,0 +1,16 @@
+Pizzería La Fogata — Preguntas Frecuentes (FAQ)
+
+1. ¿Puedo quitar ingredientes de una pizza?
+Sí. Puedes pedir que se retire cualquier ingrediente (por ejemplo: sin jalapeño, sin cebolla o sin aceitunas) sin costo adicional. No agregamos ingredientes extra fuera del catálogo.
+
+2. ¿Cómo confirman mi pedido?
+Cuando proporcionas tus productos, cantidades, nombre y modalidad de entrega (domicilio con dirección completa o recolección en sucursal), el pedido queda en estado PENDIENTE. Un encargado de la pizzería lo revisa y confirma manualmente antes de pasar a cocina.
+
+3. ¿Puedo cancelar o modificar un pedido?
+Mientras el pedido siga en estado PENDIENTE puedes solicitar cambios o cancelación. Una vez confirmado y en horno ya no es posible cancelarlo.
+
+4. ¿Emiten factura?
+Sí, solicita tu ticket en mostrador o al repartidor para facturar directamente en caja durante la misma semana de consumo.
+
+5. ¿Cuál es el máximo por pedido?
+Por capacidad del horno a la leña, se permiten entre 1 y 20 unidades por producto en un mismo pedido.
