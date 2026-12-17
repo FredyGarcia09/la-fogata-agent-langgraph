@@ -1,0 +1,438 @@
+from contextlib import ExitStack
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.prebuilt import ToolNode
+from langgraph.store.sqlite import SqliteStore
+from langgraph.types import Command, interrupt
+from langsmith import traceable
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+
+from src.base_datos import BaseDatosFogata
+from src.config import Settings
+from src.grafo.estado import EstadoAgente
+from src.grafo.prompts import SISTEMA_LA_FOGATA
+from src.herramientas.clima_mcp import crear_herramienta_clima
+from src.herramientas.conocimiento import crear_herramienta_conocimiento
+from src.herramientas.pedidos import crear_herramientas_pedidos
+from src.herramientas.preferencias import (
+    crear_herramientas_preferencias,
+    leer_preferencias_store,
+)
+from src.herramientas.slack import NotificadorSlack
+from src.rag import IndiceConocimiento
+
+
+def _configurar_langsmith(settings: Settings) -> None:
+    if settings.langsmith_tracing and settings.langsmith_api_key:
+        os.environ["LANGSMITH_TRACING"] = "true"
+        os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key
+        os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
+
+
+def _extraer_texto_mensaje(mensaje: Any) -> str:
+    contenido = getattr(mensaje, "content", "")
+    if isinstance(contenido, str):
+        return contenido
+    if isinstance(contenido, list):
+        partes = []
+        for bloque in contenido:
+            if isinstance(bloque, dict) and "text" in bloque:
+                partes.append(str(bloque["text"]))
+            else:
+                partes.append(str(bloque))
+        return "\n".join(partes)
+    return str(contenido)
+
+
+def _parsear_payload_tool(contenido: Any) -> dict[str, Any]:
+    if isinstance(contenido, dict):
+        return contenido
+    if isinstance(contenido, str):
+        try:
+            data = json.loads(contenido)
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+class ServicioAgenteFogata:
+    """Orquesta el grafo LangGraph con persistencia dual, herramientas y aprobación humana."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        llm: Any | None = None,
+        notificador_slack: NotificadorSlack | None = None,
+    ) -> None:
+        self.settings = settings
+        _configurar_langsmith(settings)
+
+        self.bd = BaseDatosFogata(settings.db_path)
+        self.bd.inicializar()
+        self.notificador_slack = notificador_slack or NotificadorSlack(settings)
+
+        self._stack = ExitStack()
+        self.checkpointer = self._stack.enter_context(
+            SqliteSaver.from_conn_string(str(settings.checkpoints_db_path))
+        )
+        self.checkpointer.setup()
+
+        self.store = self._stack.enter_context(
+            SqliteStore.from_conn_string(str(settings.store_db_path))
+        )
+        self.store.setup()
+
+        embedder = None
+        if settings.google_api_key:
+            embedder = GoogleGenerativeAIEmbeddings(
+                model=settings.gemini_embedding_model,
+                google_api_key=settings.google_api_key,
+            )
+
+        self.indice_rag = IndiceConocimiento(
+            conocimiento_dir=settings.conocimiento_dir,
+            indice_path=settings.indice_rag_path,
+            embedder=embedder,
+        )
+        self.indice_rag.construir_o_cargar()
+
+        self.tools = [
+            *crear_herramientas_pedidos(self.bd),
+            crear_herramienta_conocimiento(self.indice_rag),
+            crear_herramienta_clima(settings),
+            *crear_herramientas_preferencias(self.store),
+        ]
+        self._tool_node = ToolNode(self.tools)
+        self._llm_externo = llm
+        self._llm_con_tools = self._construir_llm_con_tools(llm)
+        self.grafo = self._compilar_grafo()
+        self._hilos_path = settings.datos_dir / "hilos.json"
+
+    def _construir_llm_con_tools(self, llm: Any | None) -> Any | None:
+        if llm is not None:
+            return llm.bind_tools(self.tools) if hasattr(llm, "bind_tools") else llm
+        if not self.settings.google_api_key:
+            return None
+        modelo = ChatGoogleGenerativeAI(
+            model=self.settings.gemini_model,
+            google_api_key=self.settings.google_api_key,
+            temperature=0.2,
+        )
+        return modelo.bind_tools(self.tools)
+
+    def cerrar(self) -> None:
+        self._stack.close()
+
+    def _compilar_grafo(self) -> Any:
+        builder = StateGraph(EstadoAgente)
+        builder.add_node("cargar_contexto", self._nodo_cargar_contexto)
+        builder.add_node("agente", self._nodo_agente)
+        builder.add_node("herramientas", self._nodo_herramientas)
+        builder.add_node("aprobacion_humana", self._nodo_aprobacion_humana)
+        builder.add_node("limite_pasos", self._nodo_limite_pasos)
+
+        builder.add_edge(START, "cargar_contexto")
+        builder.add_edge("cargar_contexto", "agente")
+        builder.add_conditional_edges(
+            "agente",
+            self._ruta_desde_agente,
+            {
+                "herramientas": "herramientas",
+                "aprobacion_humana": "aprobacion_humana",
+                "limite_pasos": "limite_pasos",
+                "fin": END,
+            },
+        )
+        builder.add_conditional_edges(
+            "herramientas",
+            self._ruta_desde_herramientas,
+            {
+                "aprobacion_humana": "aprobacion_humana",
+                "limite_pasos": "limite_pasos",
+                "agente": "agente",
+            },
+        )
+        builder.add_edge("aprobacion_humana", END)
+        builder.add_edge("limite_pasos", END)
+
+        return builder.compile(checkpointer=self.checkpointer, store=self.store)
+
+    def _nodo_cargar_contexto(self, state: EstadoAgente) -> dict[str, Any]:
+        cliente_id = state.get("cliente_id") or "anonimo"
+        prefs = leer_preferencias_store(self.store, cliente_id)
+        return {
+            "preferencias_cliente": prefs,
+            "pasos": 0,
+            "max_pasos": state.get("max_pasos") or self.settings.max_pasos_grafo,
+            "detenido_por_limite": False,
+        }
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=0.3, min=0.3, max=2.0),
+        retry=retry_if_exception_type((TimeoutError, ConnectionError, OSError)),
+        reraise=True,
+    )
+    def _invocar_llm(self, mensajes: list[Any]) -> Any:
+        if self._llm_con_tools is None:
+            raise RuntimeError("Falta configurar GOOGLE_API_KEY en el archivo .env.")
+        return self._llm_con_tools.invoke(mensajes)
+
+    def _nodo_agente(self, state: EstadoAgente) -> dict[str, Any]:
+        prefs = ", ".join(state.get("preferencias_cliente") or []) or "Ninguna registrada"
+        prompt_sys = SystemMessage(
+            content=SISTEMA_LA_FOGATA.format(
+                thread_id=state.get("thread_id", "web-default"),
+                cliente_id=state.get("cliente_id", "anonimo"),
+                preferencias=prefs,
+            )
+        )
+        respuesta = self._invocar_llm([prompt_sys, *state["messages"]])
+        return {
+            "messages": [respuesta],
+            "pasos": int(state.get("pasos", 0)) + 1,
+        }
+
+    def _nodo_herramientas(self, state: EstadoAgente) -> dict[str, Any]:
+        resultado = self._tool_node.invoke(state)
+        mensajes_tool = resultado.get("messages", [])
+        usadas = [getattr(m, "name", "") for m in mensajes_tool if isinstance(m, ToolMessage) and getattr(m, "name", "")]
+
+        pedido_id = state.get("pedido_pendiente_id")
+        estado_apr = state.get("estado_aprobacion", "")
+        for msg in mensajes_tool:
+            if isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "registrar_pedido_pendiente":
+                payload = _parsear_payload_tool(msg.content)
+                if payload.get("ok") and payload.get("pedido_id"):
+                    pedido_id = int(payload["pedido_id"])
+                    estado_apr = "PENDIENTE"
+
+        return {
+            "messages": mensajes_tool,
+            "herramientas_usadas": usadas,
+            "pedido_pendiente_id": pedido_id,
+            "estado_aprobacion": estado_apr,
+        }
+
+    def _nodo_aprobacion_humana(self, state: EstadoAgente) -> dict[str, Any]:
+        pedido_id = state.get("pedido_pendiente_id")
+        decision = interrupt({
+            "pedido_id": pedido_id,
+            "mensaje": f"Pedido #{pedido_id} en espera de aprobación manual.",
+        })
+        aprobado = bool(decision.get("aprobado")) if isinstance(decision, dict) else bool(decision)
+        motivo = str(decision.get("motivo", "")) if isinstance(decision, dict) else ""
+
+        if aprobado and pedido_id is not None:
+            pedido = self.bd.actualizar_estado_pedido(int(pedido_id), "CONFIRMADO", motivo)
+            if pedido:
+                self.notificador_slack.notificar_pedido_confirmado(pedido)
+            texto = f"Tu pedido #{pedido_id} fue aprobado y confirmado. Ya pasó a preparación."
+            nuevo_estado = "CONFIRMADO"
+        else:
+            if pedido_id is not None:
+                self.bd.actualizar_estado_pedido(int(pedido_id), "RECHAZADO", motivo)
+            detalle_motivo = f" Motivo: {motivo}." if motivo else ""
+            texto = f"Tu pedido #{pedido_id} no fue aprobado.{detalle_motivo}"
+            nuevo_estado = "RECHAZADO"
+
+        return {
+            "messages": [AIMessage(content=texto)],
+            "pedido_pendiente_id": None,
+            "estado_aprobacion": nuevo_estado,
+        }
+
+    def _nodo_limite_pasos(self, state: EstadoAgente) -> dict[str, Any]:
+        return {
+            "messages": [
+                AIMessage(
+                    content=(
+                        "Se alcanzó el límite máximo de pasos para esta consulta. "
+                        "Por favor, indícanos tu solicitud de forma concreta."
+                    )
+                )
+            ],
+            "detenido_por_limite": True,
+        }
+
+    def _ruta_desde_agente(self, state: EstadoAgente) -> str:
+        ultimo = state["messages"][-1]
+        tool_calls = getattr(ultimo, "tool_calls", None) or []
+        if tool_calls:
+            if int(state.get("pasos", 0)) >= int(state.get("max_pasos", self.settings.max_pasos_grafo)):
+                return "limite_pasos"
+            return "herramientas"
+        if state.get("pedido_pendiente_id") and state.get("estado_aprobacion") == "PENDIENTE":
+            return "aprobacion_humana"
+        return "fin"
+
+    def _ruta_desde_herramientas(self, state: EstadoAgente) -> str:
+        if state.get("pedido_pendiente_id") and state.get("estado_aprobacion") == "PENDIENTE":
+            return "aprobacion_humana"
+        if int(state.get("pasos", 0)) >= int(state.get("max_pasos", self.settings.max_pasos_grafo)):
+            return "limite_pasos"
+        return "agente"
+
+    def obtener_diagrama_mermaid(self) -> str:
+        return self.grafo.get_graph().draw_mermaid()
+
+    def _registrar_hilo(self, thread_id: str, cliente_id: str, resumen: str) -> None:
+        hilos = self.listar_hilos()
+        ahora = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        encontrado = False
+        for h in hilos:
+            if h["thread_id"] == thread_id:
+                h["ultimo_mensaje"] = resumen[:90]
+                h["actualizado_en"] = ahora
+                encontrado = True
+                break
+        if not encontrado:
+            hilos.insert(
+                0,
+                {
+                    "thread_id": thread_id,
+                    "cliente_id": cliente_id,
+                    "ultimo_mensaje": resumen[:90],
+                    "actualizado_en": ahora,
+                },
+            )
+        self._hilos_path.write_text(json.dumps(hilos, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def listar_hilos(self) -> list[dict[str, Any]]:
+        if not self._hilos_path.exists():
+            return []
+        try:
+            return json.loads(self._hilos_path.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+
+    def obtener_historial_hilo(self, thread_id: str) -> list[dict[str, str]]:
+        estado = self.grafo.get_state({"configurable": {"thread_id": thread_id}})
+        mensajes = estado.values.get("messages", []) if estado and estado.values else []
+        salida: list[dict[str, str]] = []
+        for m in mensajes:
+            if isinstance(m, HumanMessage):
+                salida.append({"rol": "usuario", "contenido": _extraer_texto_mensaje(m)})
+            elif isinstance(m, AIMessage):
+                texto = _extraer_texto_mensaje(m)
+                if texto.strip():
+                    salida.append({"rol": "asistente", "contenido": texto})
+        return salida
+
+    @traceable(name="atender_cliente_la_fogata")
+    def procesar_mensaje(
+        self,
+        mensaje: str,
+        *,
+        thread_id: str = "web-default",
+        cliente_id: str = "anonimo",
+        tipo_caso: str = "interactivo",
+    ) -> dict[str, Any]:
+        texto_entrada = (mensaje or "").strip()
+        if not texto_entrada:
+            return {
+                "ok": False,
+                "respuesta": "Por favor escribe un mensaje para poder ayudarte.",
+                "thread_id": thread_id,
+                "herramientas_usadas": [],
+                "esperando_aprobacion": False,
+                "pedido_pendiente_id": None,
+                "detenido_por_limite": False,
+            }
+
+        self._registrar_hilo(thread_id, cliente_id, texto_entrada)
+        config = {
+            "configurable": {"thread_id": thread_id},
+            "recursion_limit": max(15, self.settings.max_pasos_grafo * 3),
+            "tags": [f"caso:{tipo_caso}", "guardrails:false"],
+            "metadata": {
+                "thread_id": thread_id,
+                "cliente_id": cliente_id,
+                "tipo_caso": tipo_caso,
+                "guardrails_activos": False,
+            },
+        }
+        estado_inicial = {
+            "messages": [HumanMessage(content=texto_entrada)],
+            "thread_id": thread_id,
+            "cliente_id": cliente_id,
+            "max_pasos": self.settings.max_pasos_grafo,
+        }
+
+        try:
+            resultado = self.grafo.invoke(estado_inicial, config=config)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "respuesta": f"No se pudo completar tu solicitud en este momento: {exc}",
+                "thread_id": thread_id,
+                "herramientas_usadas": [],
+                "esperando_aprobacion": False,
+                "pedido_pendiente_id": None,
+                "detenido_por_limite": False,
+            }
+
+        snapshot = self.grafo.get_state({"configurable": {"thread_id": thread_id}})
+        esperando = bool(snapshot.next)
+        pedido_id = resultado.get("pedido_pendiente_id")
+        herramientas = list(dict.fromkeys(resultado.get("herramientas_usadas") or []))
+
+        if esperando and pedido_id is not None:
+            respuesta_texto = (
+                f"Tu pedido #{pedido_id} fue registrado y quedó pendiente de aprobación "
+                "por el equipo de Pizzería La Fogata."
+            )
+        else:
+            ai_msgs = [m for m in resultado.get("messages", []) if isinstance(m, AIMessage) and _extraer_texto_mensaje(m).strip()]
+            respuesta_texto = _extraer_texto_mensaje(ai_msgs[-1]) if ai_msgs else "Listo."
+
+        return {
+            "ok": True,
+            "respuesta": respuesta_texto,
+            "thread_id": thread_id,
+            "herramientas_usadas": herramientas,
+            "esperando_aprobacion": esperando,
+            "pedido_pendiente_id": pedido_id,
+            "detenido_por_limite": bool(resultado.get("detenido_por_limite", False)),
+        }
+
+    def reanudar_aprobacion(
+        self, pedido_id: int, aprobado: bool, motivo: str = ""
+    ) -> dict[str, Any]:
+        pedido = self.bd.obtener_pedido(pedido_id)
+        if not pedido:
+            return {"ok": False, "error": "Pedido no encontrado."}
+        if pedido["estado"] != "PENDIENTE":
+            return {"ok": False, "error": f"El pedido #{pedido_id} ya está en estado {pedido['estado']}."}
+
+        thread_id = pedido["thread_id"]
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = self.grafo.get_state(config)
+
+        if snapshot and snapshot.next:
+            self.grafo.invoke(
+                Command(resume={"aprobado": aprobado, "motivo": motivo}),
+                config=config,
+            )
+            actualizado = self.bd.obtener_pedido(pedido_id)
+            return {
+                "ok": True,
+                "pedido_id": pedido_id,
+                "estado": actualizado["estado"] if actualizado else ("CONFIRMADO" if aprobado else "RECHAZADO"),
+            }
+
+        nuevo_estado = "CONFIRMADO" if aprobado else "RECHAZADO"
+        actualizado = self.bd.actualizar_estado_pedido(pedido_id, nuevo_estado, motivo)
+        if aprobado and actualizado:
+            self.notificador_slack.notificar_pedido_confirmado(actualizado)
+        return {"ok": True, "pedido_id": pedido_id, "estado": nuevo_estado}
