@@ -16,3 +16,4 @@ class EstadoAgente(TypedDict):
     estado_aprobacion: str
     herramientas_usadas: Annotated[list[str], add]
     detenido_por_limite: bool
+    bloqueado_por_guardrail: bool
