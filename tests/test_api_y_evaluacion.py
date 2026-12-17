@@ -184,3 +184,23 @@ def test_ui_limpia_tres_pestanas_sin_jerga_tecnica(settings_prueba):
         ]
         for termino in palabras_prohibidas:
             assert termino not in texto_visible, f"Término técnico visible en UI: {termino}"
+
+        css_resp = client.get("/static/styles.css")
+        assert css_resp.status_code == 200
+        assert "#111214" in css_resp.text
+        assert "#8c141c" in css_resp.text
+        assert "#ff2a3c" in css_resp.text
+
+
+def test_error_interno_no_expone_detalles_tecnicos(settings_prueba):
+    servicio = ServicioAgenteFogata(settings_prueba, llm=None)
+    app = crear_app(settings_prueba, servicio=servicio)
+    with TestClient(app) as client:
+        r = client.post(
+            "/api/chat",
+            json={"mensaje": "Hola", "thread_id": "hilo-err", "cliente_id": "cli-err"},
+        )
+        assert r.status_code == 200
+        texto = r.json()["respuesta"]
+        assert "GOOGLE_API_KEY" not in texto
+        assert "RuntimeError" not in texto

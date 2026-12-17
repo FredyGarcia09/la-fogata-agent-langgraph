@@ -14,10 +14,10 @@
   <nav class="navbar navbar-expand-lg navbar-dark fogata-navbar shadow-sm">
     <div class="container">
       <a class="navbar-brand fw-bold d-flex align-items-center gap-2" href="#">
-        <i class="bi bi-fire text-warning"></i>
+        <i class="bi bi-fire fogata-brand-icon"></i>
         <span>Pizzería La Fogata</span>
       </a>
-      <span class="badge text-bg-light text-dark">Uriangato, Gto. · Horno a la leña</span>
+      <span class="badge fogata-badge-sede">Uriangato, Gto. · Horno a la leña</span>
     </div>
   </nav>
 
@@ -92,7 +92,7 @@
               </div>
               <div class="card-footer bg-white">
                 <form id="form-chat" class="d-flex gap-2">
-                  <input type="text" class="form-control" id="input-mensaje" placeholder="Escribe tu mensaje aquí..." autocomplete="off">
+                  <input type="text" class="form-control" id="input-mensaje" placeholder="Escribe tu mensaje aquí..." aria-label="Mensaje para el asistente" autocomplete="off">
                   <button class="btn btn-fogata px-4" type="submit" id="btn-enviar">
                     <i class="bi bi-send me-1"></i> Enviar
                   </button>
@@ -147,14 +147,14 @@
                   </p>
                 </div>
                 <div class="form-check form-switch fs-4 mb-0">
-                  <input class="form-check-input" type="checkbox" role="switch" id="switch-guardrails" checked>
+                  <input class="form-check-input" type="checkbox" role="switch" id="switch-guardrails" aria-label="Activar o desactivar protección de atención" checked>
                 </div>
               </div>
             </div>
           </div>
 
           <div class="col-md-6">
-            <div class="card shadow-sm h-100 border-danger-subtle">
+            <div class="card shadow-sm h-100 fogata-paro-card">
               <div class="card-body d-flex justify-content-between align-items-center gap-3 flex-wrap">
                 <div>
                   <h5 class="card-title mb-1">Paro de emergencia</h5>
@@ -215,7 +215,7 @@
         </div>
         <div class="modal-body" id="modal-pedido-cuerpo"></div>
         <div class="modal-footer flex-wrap gap-2">
-          <input type="text" class="form-control form-control-sm me-auto flex-grow-1" id="input-motivo-decision" placeholder="Nota o motivo opcional...">
+          <input type="text" class="form-control form-control-sm me-auto flex-grow-1" id="input-motivo-decision" placeholder="Nota o motivo opcional..." aria-label="Nota o motivo opcional">
           <button type="button" class="btn btn-outline-danger" id="btn-modal-rechazar">
             <i class="bi bi-x-circle me-1"></i> Rechazar
           </button>

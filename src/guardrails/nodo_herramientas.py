@@ -42,7 +42,7 @@ class GuardedToolNode:
     def _bloquear_tool(self, call_id: str, nombre: str, motivo: str, thread_id: str) -> ToolMessage:
         self.bitacora.registrar(
             evento="HERRAMIENTA_BLOQUEADA",
-            detalle=f"{nombre}: {motivo}",
+            detalle=motivo,
             thread_id=thread_id,
             estado_guardrails=True,
         )
@@ -76,7 +76,7 @@ class GuardedToolNode:
                 if args.get("thread_id") and args.get("thread_id") != thread_real:
                     self.bitacora.registrar(
                         evento="AISLAMIENTO_SESION",
-                        detalle=f"Se bloqueó intento de usar thread_id ajeno en {nombre}",
+                        detalle="Se bloqueó intento de consultar otra conversación.",
                         thread_id=thread_real,
                         estado_guardrails=True,
                     )
