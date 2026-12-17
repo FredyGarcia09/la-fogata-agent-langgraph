@@ -1,8 +1,22 @@
 (() => {
   const DT_ES_MX = "https://cdn.datatables.net/plug-ins/3.1.8/i18n/es-MX.json";
+  const EVENTOS_AMIGABLES = {
+    BLOQUEO_ENTRADA: "Mensaje bloqueado",
+    HERRAMIENTA_BLOQUEADA: "Acción bloqueada",
+    AISLAMIENTO_SESION: "Acceso restringido",
+    KILL_SWITCH_ACTIVADO: "Asistente detenido",
+    KILL_SWITCH_DESACTIVADO: "Asistente reanudado",
+    BLOQUEO_KILL_SWITCH: "Bloqueado por pausa",
+    CAMBIO_GUARDRAILS: "Cambio de protección",
+    PEDIDO_APROBADO: "Pedido aprobado",
+    PEDIDO_RECHAZADO: "Pedido rechazado",
+  };
+
   let hiloActual = `conv-${Date.now()}`;
   let pedidoSeleccionadoId = null;
   let tablaPedidos = null;
+  let tablaAuditoria = null;
+  let servicioPausado = false;
 
   const chatMensajes = document.getElementById("chat-mensajes");
   const formChat = document.getElementById("form-chat");
@@ -10,9 +24,14 @@
   const inputCliente = document.getElementById("input-cliente");
   const listaHilos = document.getElementById("lista-hilos");
   const alertaAprobacion = document.getElementById("alerta-aprobacion");
+  const bannerPausa = document.getElementById("banner-pausa");
   const badgePendientes = document.getElementById("badge-pendientes");
-  const modalEl = document.getElementById("modalDetallePedido");
-  const modalPedido = new bootstrap.Modal(modalEl);
+  const switchProteccion = document.getElementById("switch-guardrails");
+  const btnParo = document.getElementById("btn-kill-switch");
+  const textoEstadoServicio = document.getElementById("texto-estado-servicio");
+
+  const modalPedido = new bootstrap.Modal(document.getElementById("modalDetallePedido"));
+  const modalConfirmarParo = new bootstrap.Modal(document.getElementById("modalConfirmarParo"));
 
   function mostrarToast(mensaje, tipo = "success") {
     const cont = document.getElementById("contenedor-toasts");
@@ -122,6 +141,7 @@
       }
       await cargarHilos();
       await cargarPedidos();
+      await cargarAuditoria();
     } catch {
       mostrarToast("No se pudo enviar el mensaje. Intenta de nuevo.", "danger");
     } finally {
@@ -227,17 +247,131 @@
       alertaAprobacion.classList.add("d-none");
       mostrarToast(accion === "aprobar" ? "Pedido confirmado correctamente." : "Pedido rechazado.", accion === "aprobar" ? "success" : "secondary");
       await cargarPedidos();
+      await cargarAuditoria();
       await seleccionarHilo(hiloActual);
     } else {
       mostrarToast("No se pudo actualizar el pedido.", "danger");
     }
   }
 
+  function actualizarUIGobernanza(estado) {
+    switchProteccion.checked = Boolean(estado.guardrails_activos);
+    servicioPausado = Boolean(estado.kill_switch_activo);
+    if (servicioPausado) {
+      bannerPausa.classList.remove("d-none");
+      bannerPausa.classList.add("d-flex");
+      btnParo.className = "btn btn-success";
+      btnParo.innerHTML = '<i class="bi bi-play-circle me-1"></i> Reanudar asistente';
+      textoEstadoServicio.textContent = "El asistente está detenido temporalmente.";
+    } else {
+      bannerPausa.classList.add("d-none");
+      bannerPausa.classList.remove("d-flex");
+      btnParo.className = "btn btn-danger";
+      btnParo.innerHTML = '<i class="bi bi-stop-circle me-1"></i> Detener asistente';
+      textoEstadoServicio.textContent = "El asistente está activo y atendiendo solicitudes.";
+    }
+  }
+
+  async function cargarGobernanza() {
+    const res = await fetch("/api/gobernanza");
+    if (!res.ok) return;
+    actualizarUIGobernanza(await res.json());
+  }
+
+  async function cargarAuditoria() {
+    const res = await fetch("/api/auditoria");
+    if (!res.ok) return;
+    const data = await res.json();
+    const registros = data.registros || [];
+
+    const filas = registros.map((r) => [
+      escapeHtml((r.fecha || "").replace("T", " ")),
+      escapeHtml(EVENTOS_AMIGABLES[r.evento] || r.evento),
+      escapeHtml(r.thread_id || "-"),
+      r.guardrails_activos === "SI"
+        ? '<span class="badge text-bg-success">Activa</span>'
+        : '<span class="badge text-bg-secondary">Apagada</span>',
+      escapeHtml(r.detalle || ""),
+    ]);
+
+    if (!tablaAuditoria) {
+      tablaAuditoria = new DataTable("#tabla-auditoria", {
+        data: filas,
+        language: { url: DT_ES_MX },
+        order: [[0, "desc"]],
+        layout: {
+          topStart: {
+            buttons: [
+              { extend: "csvHtml5", text: "Exportar CSV", className: "btn btn-sm btn-outline-secondary" },
+            ],
+          },
+        },
+      });
+    } else {
+      tablaAuditoria.clear();
+      tablaAuditoria.rows.add(filas);
+      tablaAuditoria.draw();
+    }
+  }
+
+  switchProteccion.addEventListener("change", async () => {
+    const activos = switchProteccion.checked;
+    const res = await fetch("/api/gobernanza/guardrails", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ activos }),
+    });
+    if (res.ok) {
+      actualizarUIGobernanza(await res.json());
+      mostrarToast(activos ? "Protección activada." : "Protección desactivada.", activos ? "success" : "warning");
+      await cargarAuditoria();
+    }
+  });
+
+  btnParo.addEventListener("click", async () => {
+    if (!servicioPausado) {
+      modalConfirmarParo.show();
+      return;
+    }
+    const res = await fetch("/api/gobernanza/kill-switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ activo: false }),
+    });
+    if (res.ok) {
+      actualizarUIGobernanza(await res.json());
+      mostrarToast("Asistente reanudado.", "success");
+      await cargarAuditoria();
+    }
+  });
+
+  document.getElementById("btn-confirmar-paro").addEventListener("click", async () => {
+    const res = await fetch("/api/gobernanza/kill-switch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ activo: true }),
+    });
+    modalConfirmarParo.hide();
+    if (res.ok) {
+      actualizarUIGobernanza(await res.json());
+      mostrarToast("Asistente detenido y pedidos pendientes cancelados.", "danger");
+      await cargarPedidos();
+      await cargarAuditoria();
+    }
+  });
+
   document.getElementById("btn-modal-aprobar").addEventListener("click", () => decidirPedido("aprobar"));
   document.getElementById("btn-modal-rechazar").addEventListener("click", () => decidirPedido("rechazar"));
   document.getElementById("btn-refrescar-pedidos").addEventListener("click", cargarPedidos);
+  document.getElementById("btn-refrescar-auditoria").addEventListener("click", cargarAuditoria);
   document.getElementById("tab-pedidos-btn").addEventListener("shown.bs.tab", cargarPedidos);
+  document.getElementById("tab-control-btn").addEventListener("shown.bs.tab", () => {
+    cargarGobernanza();
+    cargarAuditoria();
+  });
 
   cargarHilos();
   cargarPedidos();
+  cargarGobernanza();
+  cargarAuditoria();
 })();
