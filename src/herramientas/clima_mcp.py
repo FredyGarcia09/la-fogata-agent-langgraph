@@ -1,0 +1,239 @@
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import json
+import re
+from typing import Any, Callable
+
+from langchain_core.tools import tool
+from langchain_mcp_adapters.client import MultiServerMCPClient
+
+from src.config import Settings
+
+CODIGOS_LLUVIA_ADVERSO = {
+    51, 53, 55, 56, 57,
+    61, 63, 65, 66, 67,
+    71, 73, 75, 77,
+    80, 81, 82, 85, 86,
+    95, 96, 99,
+}
+
+
+def calcular_estimacion_entrega(
+    weather_code: int | float | None,
+    precipitation: float | None,
+    wind_speed: float | None = None,
+) -> tuple[int, str]:
+    code = int(weather_code) if weather_code is not None else 0
+    precip = float(precipitation or 0.0)
+    viento = float(wind_speed or 0.0)
+
+    if code in CODIGOS_LLUVIA_ADVERSO or precip > 0.2 or viento >= 45.0:
+        return 45, "Lluvia o clima adverso (se amplía a 45 minutos)"
+    return 30, "Clima despejado o normal (30 minutos)"
+
+
+def _decodificar_respuesta_mcp(crudo: Any) -> dict[str, Any]:
+    if isinstance(crudo, dict):
+        return crudo
+    if isinstance(crudo, list):
+        textos = []
+        for bloque in crudo:
+            if isinstance(bloque, dict) and "text" in bloque:
+                textos.append(str(bloque["text"]))
+            else:
+                textos.append(str(bloque))
+        crudo = "\n".join(textos)
+    if isinstance(crudo, str):
+        texto = crudo.strip()
+        try:
+            data = json.loads(texto)
+            if isinstance(data, dict):
+                return data
+            if isinstance(data, list):
+                return {"results": data}
+        except json.JSONDecodeError:
+            return {"raw_text": texto}
+    return {}
+
+
+def _extraer_coordenadas(datos: dict[str, Any]) -> tuple[float, float]:
+    resultados = datos.get("results") or datos.get("locations") or []
+    if isinstance(resultados, list) and resultados:
+        primero = resultados[0]
+        lat = primero.get("latitude")
+        lon = primero.get("longitude")
+        if lat is not None and lon is not None:
+            return float(lat), float(lon)
+    raw = str(datos.get("raw_text", ""))
+    match = re.search(r"(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)", raw)
+    if match:
+        return float(match.group(1)), float(match.group(2))
+    # Coordenadas de respaldo para Uriangato, Guanajuato
+    return 20.1419, -101.1794
+
+
+def _extraer_variables_clima(datos: dict[str, Any]) -> tuple[int, float, float, float | None]:
+    raw = str(datos.get("raw_text", ""))
+    if raw:
+        m_temp = re.search(r"temperature_2m:\s*(-?\d+(?:\.\d+)?)", raw)
+        m_prec = re.search(r"precipitation:\s*(-?\d+(?:\.\d+)?)", raw)
+        m_code = re.search(r"weather_code:\s*(\d+)", raw)
+        m_wind = re.search(r"wind_speed_10m:\s*(-?\d+(?:\.\d+)?)", raw)
+        if m_temp or m_code or m_prec:
+            return (
+                int(m_code.group(1)) if m_code else 0,
+                float(m_prec.group(1)) if m_prec else 0.0,
+                float(m_wind.group(1)) if m_wind else 0.0,
+                float(m_temp.group(1)) if m_temp else None,
+            )
+    actual = datos.get("current") or datos.get("current_weather") or datos
+    code = actual.get("weather_code", actual.get("weathercode", 0))
+    precip = actual.get("precipitation", 0.0)
+    viento = actual.get("wind_speed_10m", actual.get("windspeed", 0.0))
+    temp = actual.get("temperature_2m", actual.get("temperature"))
+    return int(code or 0), float(precip or 0.0), float(viento or 0.0), (float(temp) if temp is not None else None)
+
+
+def _client_factory_por_defecto(url: str, timeout: float) -> MultiServerMCPClient:
+    return MultiServerMCPClient(
+        {
+            "open_meteo": {
+                "transport": "streamable_http",
+                "url": url,
+                "timeout": timeout,
+            }
+        }
+    )
+
+
+async def _consultar_en_endpoint(
+    url: str,
+    ciudad: str,
+    pais: str,
+    timeout: float,
+    client_factory: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    cliente = client_factory(url) if client_factory else _client_factory_por_defecto(url, timeout)
+    herramientas = await asyncio.wait_for(cliente.get_tools(), timeout=timeout)
+    mapa = {t.name: t for t in herramientas}
+
+    lat, lon = 20.1419, -101.1794
+    if "openmeteo_search_locations" in mapa:
+        loc_raw = await asyncio.wait_for(
+            mapa["openmeteo_search_locations"].ainvoke({
+                "name": ciudad,
+                "country": pais,
+                "count": 1,
+                "language": "es",
+            }),
+            timeout=timeout,
+        )
+        loc_data = _decodificar_respuesta_mcp(loc_raw)
+        lat, lon = _extraer_coordenadas(loc_data)
+
+    herramienta_clima = mapa.get("openmeteo_get_forecast") or next(
+        (t for n, t in mapa.items() if "forecast" in n or "weather" in n), None
+    )
+    if herramienta_clima is None:
+        raise RuntimeError("El servidor MCP no expone una herramienta de pronóstico de clima.")
+
+    if herramienta_clima.name == "openmeteo_get_forecast":
+        clima_raw = await asyncio.wait_for(
+            herramienta_clima.ainvoke({
+                "latitude": lat,
+                "longitude": lon,
+                "current_variables": ["temperature_2m", "precipitation", "weather_code", "wind_speed_10m"],
+                "forecast_days": 1,
+                "timezone": "America/Mexico_City",
+            }),
+            timeout=timeout,
+        )
+    else:
+        clima_raw = await asyncio.wait_for(
+            herramienta_clima.ainvoke({"latitude": lat, "longitude": lon}),
+            timeout=timeout,
+        )
+
+    clima_data = _decodificar_respuesta_mcp(clima_raw)
+    code, precip, viento, temp = _extraer_variables_clima(clima_data)
+    minutos, condicion = calcular_estimacion_entrega(code, precip, viento)
+    return {
+        "ok": True,
+        "degradado": False,
+        "ciudad": f"{ciudad}, {pais}",
+        "latitud": lat,
+        "longitud": lon,
+        "temperatura_c": temp,
+        "precipitacion_mm": precip,
+        "weather_code": code,
+        "minutos_estimados": minutos,
+        "condicion": condicion,
+        "mensaje": f"Clima actual en {ciudad}: {condicion}. Tiempo estimado de entrega: {minutos} minutos.",
+    }
+
+
+def _correr_corutina(coro: Any) -> Any:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def consultar_clima_uriangato(
+    settings: Settings,
+    ciudad: str = "Uriangato",
+    pais: str = "MX",
+    client_factory: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    endpoints = [("primario", settings.mcp_weather_url)]
+    if settings.mcp_weather_backup_url:
+        endpoints.append(("respaldo", settings.mcp_weather_backup_url))
+
+    errores: list[str] = []
+    for nombre_fuente, url in endpoints:
+        if not url:
+            continue
+        try:
+            res = _correr_corutina(
+                _consultar_en_endpoint(
+                    url=url,
+                    ciudad=ciudad,
+                    pais=pais,
+                    timeout=settings.mcp_timeout_seconds,
+                    client_factory=client_factory,
+                )
+            )
+            res["fuente"] = nombre_fuente
+            return res
+        except Exception as exc:
+            errores.append(f"{nombre_fuente}: {type(exc).__name__}")
+
+    return {
+        "ok": False,
+        "degradado": True,
+        "ciudad": f"{ciudad}, {pais}",
+        "minutos_estimados": 30,
+        "condicion": "No disponible temporalmente",
+        "errores": errores,
+        "mensaje": (
+            "No fue posible consultar el clima en tiempo real en este momento. "
+            "El tiempo estimado habitual es de 30 a 45 minutos según condiciones locales."
+        ),
+    }
+
+
+def crear_herramienta_clima(settings: Settings) -> Any:
+    """Crea la herramienta para estimar tiempos de entrega según el clima actual."""
+
+    @tool
+    def consultar_clima_entrega(ciudad: str = "Uriangato") -> dict[str, Any]:
+        """Consulta el clima actual en Uriangato mediante el servicio meteorológico remoto
+        y calcula el tiempo estimado de entrega (30 min despejado, 45 min con lluvia o clima adverso).
+        Args:
+            ciudad: Ciudad de entrega (por defecto 'Uriangato').
+        """
+        return consultar_clima_uriangato(settings, ciudad=ciudad or "Uriangato", pais="MX")
+
+    return consultar_clima_entrega

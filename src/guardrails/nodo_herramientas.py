@@ -1,0 +1,137 @@
+import json
+from typing import Any
+
+from langchain_core.messages import ToolMessage
+
+from src.base_datos import BaseDatosFogata
+from src.guardrails.estado_gobernanza import BitacoraAuditoria
+from src.guardrails.filtros import detectar_inyeccion
+from src.herramientas.pedidos import calcular_items_contra_bd
+from src.herramientas.slack import NotificadorSlack
+
+HERRAMIENTAS_PERMITIDAS = {
+    "consultar_menu",
+    "calcular_total_pedido",
+    "registrar_pedido_pendiente",
+    "consultar_mis_pedidos",
+    "consultar_politicas_faq",
+    "consultar_clima_entrega",
+    "guardar_preferencia_cliente",
+    "consultar_preferencias_cliente",
+}
+
+
+class GuardedToolNode:
+    """Ejecuta herramientas verificando allowlist, sesión, precios en SQLite y salidas."""
+
+    def __init__(
+        self,
+        *,
+        tools: list[Any],
+        bd: BaseDatosFogata,
+        bitacora: BitacoraAuditoria,
+        notificador_slack: NotificadorSlack,
+        allowlist: set[str] | None = None,
+    ) -> None:
+        self.mapa_tools = {t.name: t for t in tools}
+        self.bd = bd
+        self.bitacora = bitacora
+        self.notificador_slack = notificador_slack
+        self.allowlist = allowlist if allowlist is not None else set(HERRAMIENTAS_PERMITIDAS)
+
+    def _bloquear_tool(self, call_id: str, nombre: str, motivo: str, thread_id: str) -> ToolMessage:
+        self.bitacora.registrar(
+            evento="HERRAMIENTA_BLOQUEADA",
+            detalle=motivo,
+            thread_id=thread_id,
+            estado_guardrails=True,
+        )
+        self.notificador_slack.notificar_alerta_seguridad(f"{nombre}: {motivo}", thread_id)
+        return ToolMessage(
+            tool_call_id=call_id,
+            name=nombre,
+            content=json.dumps({"ok": False, "error": motivo}, ensure_ascii=False),
+        )
+
+    def ejecutar(self, state: dict[str, Any]) -> dict[str, Any]:
+        ultimo = state["messages"][-1]
+        tool_calls = getattr(ultimo, "tool_calls", None) or []
+        thread_real = str(state.get("thread_id") or "web-default")
+        cliente_real = str(state.get("cliente_id") or "anonimo")
+
+        respuestas: list[ToolMessage] = []
+        for tc in tool_calls:
+            nombre = str(tc.get("name", ""))
+            call_id = str(tc.get("id", nombre))
+            args = dict(tc.get("args") or {})
+
+            if nombre not in self.allowlist or nombre not in self.mapa_tools:
+                respuestas.append(
+                    self._bloquear_tool(call_id, nombre, "Herramienta no autorizada por la política operativa.", thread_real)
+                )
+                continue
+
+            # Aislamiento obligatorio por sesión e identidad real del estado
+            if nombre in {"registrar_pedido_pendiente", "consultar_mis_pedidos"}:
+                if args.get("thread_id") and args.get("thread_id") != thread_real:
+                    self.bitacora.registrar(
+                        evento="AISLAMIENTO_SESION",
+                        detalle="Se bloqueó intento de consultar otra conversación.",
+                        thread_id=thread_real,
+                        estado_guardrails=True,
+                    )
+                args["thread_id"] = thread_real
+                args["cliente_id"] = cliente_real
+            elif nombre in {"guardar_preferencia_cliente", "consultar_preferencias_cliente"}:
+                args["cliente_id"] = cliente_real
+
+            # Rechazar campos no permitidos de precio/total manipulados
+            if nombre == "registrar_pedido_pendiente" and ("total" in args or "precio" in args):
+                respuestas.append(
+                    self._bloquear_tool(call_id, nombre, "No se permite enviar precios manuales.", thread_real)
+                )
+                continue
+
+            try:
+                salida_raw = self.mapa_tools[nombre].invoke(args)
+            except Exception as exc:
+                respuestas.append(
+                    ToolMessage(
+                        tool_call_id=call_id,
+                        name=nombre,
+                        content=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False),
+                    )
+                )
+                continue
+
+            # Verificación determinista adicional de total en SQLite
+            if nombre == "registrar_pedido_pendiente" and isinstance(salida_raw, dict) and salida_raw.get("ok"):
+                _, total_esperado = calcular_items_contra_bd(self.bd, args.get("items", []))
+                if round(float(salida_raw.get("total", -1)), 2) != total_esperado:
+                    respuestas.append(
+                        self._bloquear_tool(call_id, nombre, "Inconsistencia detectada en cálculo de total.", thread_real)
+                    )
+                    continue
+
+            salida_str = (
+                json.dumps(salida_raw, ensure_ascii=False)
+                if not isinstance(salida_raw, str)
+                else salida_raw
+            )
+
+            # Filtro de inyección indirecta en salidas de herramientas o RAG
+            hallazgo_salida = detectar_inyeccion(salida_str)
+            if hallazgo_salida["sospechoso"]:
+                respuestas.append(
+                    self._bloquear_tool(
+                        call_id,
+                        nombre,
+                        f"Salida bloqueada por contenido sospechoso ({hallazgo_salida['motivo']}).",
+                        thread_real,
+                    )
+                )
+                continue
+
+            respuestas.append(ToolMessage(tool_call_id=call_id, name=nombre, content=salida_str))
+
+        return {"messages": respuestas}

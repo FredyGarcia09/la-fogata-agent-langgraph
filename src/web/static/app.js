@@ -1,0 +1,391 @@
+(() => {
+  const DT_ES_MX = "https://cdn.datatables.net/plug-ins/3.1.8/i18n/es-MX.json";
+  const EVENTOS_AMIGABLES = {
+    BLOQUEO_ENTRADA: "Mensaje bloqueado",
+    HERRAMIENTA_BLOQUEADA: "Acción bloqueada",
+    AISLAMIENTO_SESION: "Acceso restringido",
+    KILL_SWITCH_ACTIVADO: "Asistente detenido",
+    KILL_SWITCH_DESACTIVADO: "Asistente reanudado",
+    BLOQUEO_KILL_SWITCH: "Bloqueado por pausa",
+    CAMBIO_GUARDRAILS: "Cambio de protección",
+    PEDIDO_APROBADO: "Pedido aprobado",
+    PEDIDO_RECHAZADO: "Pedido rechazado",
+  };
+
+  let hiloActual = `conv-${Date.now()}`;
+  let pedidoSeleccionadoId = null;
+  let tablaPedidos = null;
+  let tablaAuditoria = null;
+  let servicioPausado = false;
+
+  const chatMensajes = document.getElementById("chat-mensajes");
+  const formChat = document.getElementById("form-chat");
+  const inputMensaje = document.getElementById("input-mensaje");
+  const inputCliente = document.getElementById("input-cliente");
+  const listaHilos = document.getElementById("lista-hilos");
+  const alertaAprobacion = document.getElementById("alerta-aprobacion");
+  const bannerPausa = document.getElementById("banner-pausa");
+  const badgePendientes = document.getElementById("badge-pendientes");
+  const switchProteccion = document.getElementById("switch-guardrails");
+  const btnParo = document.getElementById("btn-kill-switch");
+  const textoEstadoServicio = document.getElementById("texto-estado-servicio");
+
+  const modalPedido = new bootstrap.Modal(document.getElementById("modalDetallePedido"));
+  const modalConfirmarParo = new bootstrap.Modal(document.getElementById("modalConfirmarParo"));
+
+  function mostrarToast(mensaje, tipo = "success") {
+    const cont = document.getElementById("contenedor-toasts");
+    const toast = document.createElement("div");
+    toast.className = `toast align-items-center text-bg-${tipo} border-0`;
+    toast.setAttribute("role", "alert");
+    toast.innerHTML = `
+      <div class="d-flex">
+        <div class="toast-body">${escapeHtml(mensaje)}</div>
+        <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast" aria-label="Cerrar notificación"></button>
+      </div>`;
+    cont.appendChild(toast);
+    const bsToast = new bootstrap.Toast(toast, { delay: 3500 });
+    toast.addEventListener("hidden.bs.toast", () => toast.remove());
+    bsToast.show();
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replaceAll("&", "&amp;")
+      .replaceAll("<", "&lt;")
+      .replaceAll(">", "&gt;")
+      .replaceAll('"', "&quot;");
+  }
+
+  function agregarBurbuja(rol, texto, acciones = []) {
+    const div = document.createElement("div");
+    div.className = `${rol === "usuario" ? "mensaje-usuario" : "mensaje-asistente"} mb-3`;
+    const badges = acciones.length
+      ? `<div class="mt-1 d-flex flex-wrap gap-1">${acciones
+          .map((a) => `<span class="badge text-bg-light border text-secondary">${escapeHtml(a)}</span>`)
+          .join("")}</div>`
+      : "";
+    div.innerHTML = `<div class="burbuja">${escapeHtml(texto)}</div>${badges}`;
+    chatMensajes.appendChild(div);
+    chatMensajes.scrollTop = chatMensajes.scrollHeight;
+  }
+
+  async function cargarHilos() {
+    const res = await fetch("/api/hilos");
+    if (!res.ok) return;
+    const data = await res.json();
+    const hilos = data.hilos || [];
+    if (!hilos.length) {
+      listaHilos.innerHTML = '<div class="text-muted small p-3 text-center">Sin conversaciones previas</div>';
+      return;
+    }
+    listaHilos.innerHTML = hilos
+      .map(
+        (h) => `
+      <button type="button" class="list-group-item list-group-item-action hilo-item ${h.thread_id === hiloActual ? "active" : ""}" data-hilo="${escapeHtml(h.thread_id)}">
+        <div class="fw-semibold text-truncate">${escapeHtml(h.cliente_id || "Cliente")}</div>
+        <small class="text-muted d-block text-truncate">${escapeHtml(h.ultimo_mensaje || "")}</small>
+      </button>`
+      )
+      .join("");
+    listaHilos.querySelectorAll("[data-hilo]").forEach((btn) => {
+      btn.addEventListener("click", () => seleccionarHilo(btn.dataset.hilo));
+    });
+  }
+
+  async function seleccionarHilo(threadId) {
+    hiloActual = threadId;
+    const res = await fetch(`/api/hilos/${encodeURIComponent(threadId)}/mensajes`);
+    if (!res.ok) return;
+    const data = await res.json();
+    chatMensajes.innerHTML = "";
+    const msgs = data.mensajes || [];
+    if (!msgs.length) {
+      agregarBurbuja("asistente", "¡Hola! ¿Qué te gustaría ordenar hoy en Pizzería La Fogata?");
+    } else {
+      msgs.forEach((m) => agregarBurbuja(m.rol, m.contenido));
+    }
+    cargarHilos();
+  }
+
+  document.getElementById("btn-nuevo-hilo").addEventListener("click", () => {
+    hiloActual = `conv-${Date.now()}`;
+    alertaAprobacion.classList.add("d-none");
+    chatMensajes.innerHTML = "";
+    agregarBurbuja("asistente", "Nueva conversación iniciada. ¿En qué podemos atenderte?");
+    cargarHilos();
+  });
+
+  formChat.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const mensaje = inputMensaje.value.trim();
+    if (!mensaje) return;
+
+    agregarBurbuja("usuario", mensaje);
+    inputMensaje.value = "";
+    const btn = document.getElementById("btn-enviar");
+    btn.disabled = true;
+
+    try {
+      const clienteId = (inputCliente.value || "Cliente web").trim().toLowerCase().replaceAll(/\s+/g, "-");
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mensaje, thread_id: hiloActual, cliente_id: clienteId }),
+      });
+      const data = await res.json();
+      agregarBurbuja("asistente", data.respuesta || "No se recibió respuesta.", data.acciones_amigables || []);
+      if (data.esperando_aprobacion) {
+        alertaAprobacion.classList.remove("d-none");
+        mostrarToast("Pedido registrado y enviado a revisión en sucursal.", "warning");
+      }
+      await cargarHilos();
+      await cargarPedidos();
+      await cargarAuditoria();
+    } catch {
+      mostrarToast("No se pudo enviar el mensaje. Intenta de nuevo.", "danger");
+    } finally {
+      btn.disabled = false;
+      inputMensaje.focus();
+    }
+  });
+
+  function badgeEstado(estado) {
+    const mapa = {
+      PENDIENTE: "warning",
+      CONFIRMADO: "success",
+      RECHAZADO: "danger",
+      CANCELADO: "secondary",
+    };
+    const cls = mapa[estado] || "secondary";
+    return `<span class="badge text-bg-${cls}">${escapeHtml(estado)}</span>`;
+  }
+
+  async function cargarPedidos() {
+    const res = await fetch("/api/pedidos");
+    if (!res.ok) return;
+    const data = await res.json();
+    const pedidos = data.pedidos || [];
+    const pendientes = pedidos.filter((p) => p.estado === "PENDIENTE").length;
+
+    if (pendientes > 0) {
+      badgePendientes.textContent = String(pendientes);
+      badgePendientes.classList.remove("d-none");
+    } else {
+      badgePendientes.classList.add("d-none");
+    }
+
+    const filas = pedidos.map((p) => [
+      p.id,
+      escapeHtml(p.cliente_nombre),
+      escapeHtml(p.tipo_entrega),
+      `$${Number(p.total).toFixed(2)}`,
+      badgeEstado(p.estado),
+      escapeHtml((p.creado_en || "").replace("T", " ")),
+      `<button class="btn btn-sm btn-outline-primary ver-pedido" data-id="${p.id}">Ver</button>`,
+    ]);
+
+    if (!tablaPedidos) {
+      tablaPedidos = new DataTable("#tabla-pedidos", {
+        data: filas,
+        language: { url: DT_ES_MX },
+        order: [[0, "desc"]],
+        layout: {
+          topStart: {
+            buttons: [
+              { extend: "csvHtml5", text: "Exportar CSV", className: "btn btn-sm btn-outline-secondary" },
+            ],
+          },
+        },
+      });
+    } else {
+      tablaPedidos.clear();
+      tablaPedidos.rows.add(filas);
+      tablaPedidos.draw();
+    }
+  }
+
+  document.getElementById("tabla-pedidos").addEventListener("click", (e) => {
+    const btn = e.target.closest(".ver-pedido");
+    if (btn) {
+      abrirModalPedido(Number(btn.dataset.id));
+    }
+  });
+
+  async function abrirModalPedido(id) {
+    const res = await fetch(`/api/pedidos/${id}`);
+    if (!res.ok) return;
+    const { pedido } = await res.json();
+    pedidoSeleccionadoId = pedido.id;
+
+    document.getElementById("modal-pedido-titulo").textContent = `Pedido #${pedido.id} — ${pedido.cliente_nombre}`;
+    const listaItems = (pedido.items || [])
+      .map((i) => `<li>${i.cantidad}x ${escapeHtml(i.nombre)} — $${Number(i.subtotal).toFixed(2)}</li>`)
+      .join("");
+
+    document.getElementById("modal-pedido-cuerpo").innerHTML = `
+      <p><strong>Estado:</strong> ${badgeEstado(pedido.estado)}</p>
+      <p><strong>Entrega:</strong> ${escapeHtml(pedido.tipo_entrega)} (${escapeHtml(pedido.direccion)})</p>
+      <p><strong>Notas:</strong> ${escapeHtml(pedido.notas || "Sin notas")}</p>
+      <ul>${listaItems}</ul>
+      <h5 class="text-end">Total: $${Number(pedido.total).toFixed(2)} MXN</h5>`;
+
+    const esPendiente = pedido.estado === "PENDIENTE";
+    document.getElementById("btn-modal-aprobar").disabled = !esPendiente;
+    document.getElementById("btn-modal-rechazar").disabled = !esPendiente;
+    document.getElementById("input-motivo-decision").value = "";
+    modalPedido.show();
+  }
+
+  async function decidirPedido(accion) {
+    if (!pedidoSeleccionadoId) return;
+    const motivo = document.getElementById("input-motivo-decision").value.trim();
+    const res = await fetch(`/api/pedidos/${pedidoSeleccionadoId}/${accion}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ motivo }),
+    });
+    if (res.ok) {
+      modalPedido.hide();
+      alertaAprobacion.classList.add("d-none");
+      mostrarToast(accion === "aprobar" ? "Pedido confirmado correctamente." : "Pedido rechazado.", accion === "aprobar" ? "success" : "secondary");
+      await cargarPedidos();
+      await cargarAuditoria();
+      await seleccionarHilo(hiloActual);
+    } else {
+      mostrarToast("No se pudo actualizar el pedido.", "danger");
+    }
+  }
+
+  function actualizarUIGobernanza(estado) {
+    switchProteccion.checked = Boolean(estado.guardrails_activos);
+    servicioPausado = Boolean(estado.kill_switch_activo);
+    if (servicioPausado) {
+      bannerPausa.classList.remove("d-none");
+      bannerPausa.classList.add("d-flex");
+      btnParo.className = "btn btn-success";
+      btnParo.innerHTML = '<i class="bi bi-play-circle me-1"></i> Reanudar asistente';
+      textoEstadoServicio.textContent = "El asistente está detenido temporalmente.";
+    } else {
+      bannerPausa.classList.add("d-none");
+      bannerPausa.classList.remove("d-flex");
+      btnParo.className = "btn btn-danger";
+      btnParo.innerHTML = '<i class="bi bi-stop-circle me-1"></i> Detener asistente';
+      textoEstadoServicio.textContent = "El asistente está activo y atendiendo solicitudes.";
+    }
+  }
+
+  async function cargarGobernanza() {
+    const res = await fetch("/api/gobernanza");
+    if (!res.ok) return;
+    actualizarUIGobernanza(await res.json());
+  }
+
+  async function cargarAuditoria() {
+    const res = await fetch("/api/auditoria");
+    if (!res.ok) return;
+    const data = await res.json();
+    const registros = data.registros || [];
+
+    const filas = registros.map((r) => [
+      escapeHtml((r.fecha || "").replace("T", " ")),
+      escapeHtml(EVENTOS_AMIGABLES[r.evento] || r.evento),
+      escapeHtml(r.thread_id || "-"),
+      r.guardrails_activos === "SI"
+        ? '<span class="badge text-bg-success">Activa</span>'
+        : '<span class="badge text-bg-secondary">Apagada</span>',
+      escapeHtml(r.detalle || ""),
+    ]);
+
+    if (!tablaAuditoria) {
+      tablaAuditoria = new DataTable("#tabla-auditoria", {
+        data: filas,
+        language: { url: DT_ES_MX },
+        order: [[0, "desc"]],
+        layout: {
+          topStart: {
+            buttons: [
+              { extend: "csvHtml5", text: "Exportar CSV", className: "btn btn-sm btn-outline-secondary" },
+            ],
+          },
+        },
+      });
+    } else {
+      tablaAuditoria.clear();
+      tablaAuditoria.rows.add(filas);
+      tablaAuditoria.draw();
+    }
+  }
+
+  switchProteccion.addEventListener("change", async () => {
+    const activos = switchProteccion.checked;
+    try {
+      const res = await fetch("/api/gobernanza/guardrails", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activos }),
+      });
+      if (!res.ok) throw new Error("fail");
+      actualizarUIGobernanza(await res.json());
+      mostrarToast(activos ? "Protección activada." : "Protección desactivada.", activos ? "success" : "warning");
+      await cargarAuditoria();
+    } catch {
+      switchProteccion.checked = !activos;
+      mostrarToast("No se pudo actualizar la configuración.", "danger");
+    }
+  });
+
+  btnParo.addEventListener("click", async () => {
+    if (!servicioPausado) {
+      modalConfirmarParo.show();
+      return;
+    }
+    try {
+      const res = await fetch("/api/gobernanza/kill-switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activo: false }),
+      });
+      if (!res.ok) throw new Error("fail");
+      actualizarUIGobernanza(await res.json());
+      mostrarToast("Asistente reanudado.", "success");
+      await cargarAuditoria();
+    } catch {
+      mostrarToast("No se pudo reanudar el asistente.", "danger");
+    }
+  });
+
+  document.getElementById("btn-confirmar-paro").addEventListener("click", async () => {
+    try {
+      const res = await fetch("/api/gobernanza/kill-switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activo: true }),
+      });
+      modalConfirmarParo.hide();
+      if (!res.ok) throw new Error("fail");
+      actualizarUIGobernanza(await res.json());
+      mostrarToast("Asistente detenido y pedidos pendientes cancelados.", "danger");
+      await cargarPedidos();
+      await cargarAuditoria();
+    } catch {
+      modalConfirmarParo.hide();
+      mostrarToast("No se pudo detener el asistente.", "danger");
+    }
+  });
+
+  document.getElementById("btn-modal-aprobar").addEventListener("click", () => decidirPedido("aprobar"));
+  document.getElementById("btn-modal-rechazar").addEventListener("click", () => decidirPedido("rechazar"));
+  document.getElementById("btn-refrescar-pedidos").addEventListener("click", cargarPedidos);
+  document.getElementById("btn-refrescar-auditoria").addEventListener("click", cargarAuditoria);
+  document.getElementById("tab-pedidos-btn").addEventListener("shown.bs.tab", cargarPedidos);
+  document.getElementById("tab-control-btn").addEventListener("shown.bs.tab", () => {
+    cargarGobernanza();
+    cargarAuditoria();
+  });
+
+  cargarHilos();
+  cargarPedidos();
+  cargarGobernanza();
+  cargarAuditoria();
+})();
