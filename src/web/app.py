@@ -3,7 +3,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -32,6 +32,14 @@ class SolicitudChat(BaseModel):
 
 class SolicitudDecisionPedido(BaseModel):
     motivo: str = Field(default="", max_length=300)
+
+
+class SolicitudGuardrails(BaseModel):
+    activos: bool
+
+
+class SolicitudKillSwitch(BaseModel):
+    activo: bool
 
 
 def crear_app(
@@ -121,6 +129,37 @@ def crear_app(
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("error", "No se pudo rechazar"))
         return res
+
+    @app.get("/api/gobernanza")
+    def obtener_gobernanza() -> dict[str, Any]:
+        srv = obtener_servicio()
+        return srv.obtener_estado_gobernanza()
+
+    @app.post("/api/gobernanza/guardrails")
+    def cambiar_guardrails(body: SolicitudGuardrails) -> dict[str, Any]:
+        srv = obtener_servicio()
+        return srv.establecer_guardrails(body.activos, usuario="panel-web")
+
+    @app.post("/api/gobernanza/kill-switch")
+    def cambiar_kill_switch(body: SolicitudKillSwitch) -> dict[str, Any]:
+        srv = obtener_servicio()
+        return srv.establecer_kill_switch(body.activo, usuario="panel-web")
+
+    @app.get("/api/auditoria")
+    def listar_auditoria() -> dict[str, Any]:
+        srv = obtener_servicio()
+        return {"registros": srv.listar_auditoria()}
+
+    @app.get("/api/auditoria/csv")
+    def exportar_auditoria_csv() -> PlainTextResponse:
+        srv = obtener_servicio()
+        ruta = srv.bitacora.ruta
+        contenido = ruta.read_text(encoding="utf-8") if ruta.exists() else "fecha,evento,thread_id,guardrails_activos,detalle\n"
+        return PlainTextResponse(
+            content=contenido,
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="auditoria_la_fogata.csv"'},
+        )
 
     return app
 
