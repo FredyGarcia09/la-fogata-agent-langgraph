@@ -19,6 +19,9 @@ from src.base_datos import BaseDatosFogata
 from src.config import Settings
 from src.grafo.estado import EstadoAgente
 from src.grafo.prompts import SISTEMA_LA_FOGATA
+from src.guardrails.estado_gobernanza import BitacoraAuditoria, GestorGobernanza
+from src.guardrails.filtros import detectar_inyeccion, enmascarar_pii
+from src.guardrails.nodo_herramientas import GuardedToolNode
 from src.herramientas.clima_mcp import crear_herramienta_clima
 from src.herramientas.conocimiento import crear_herramienta_conocimiento
 from src.herramientas.pedidos import crear_herramientas_pedidos
@@ -80,6 +83,11 @@ class ServicioAgenteFogata:
         self.bd = BaseDatosFogata(settings.db_path)
         self.bd.inicializar()
         self.notificador_slack = notificador_slack or NotificadorSlack(settings)
+        self.gobernanza = GestorGobernanza(
+            settings.gobernanza_json_path,
+            guardrails_inicial=settings.guardrails_activos,
+        )
+        self.bitacora = BitacoraAuditoria(settings.auditoria_csv_path)
 
         self._stack = ExitStack()
         self.checkpointer = self._stack.enter_context(
@@ -113,6 +121,12 @@ class ServicioAgenteFogata:
             *crear_herramientas_preferencias(self.store),
         ]
         self._tool_node = ToolNode(self.tools)
+        self._guarded_tool_node = GuardedToolNode(
+            tools=self.tools,
+            bd=self.bd,
+            bitacora=self.bitacora,
+            notificador_slack=self.notificador_slack,
+        )
         self._llm_externo = llm
         self._llm_con_tools = self._construir_llm_con_tools(llm)
         self.grafo = self._compilar_grafo()
@@ -175,6 +189,7 @@ class ServicioAgenteFogata:
             "pasos": 0,
             "max_pasos": state.get("max_pasos") or self.settings.max_pasos_grafo,
             "detenido_por_limite": False,
+            "bloqueado_por_guardrail": False,
         }
 
     @retry(
@@ -204,7 +219,11 @@ class ServicioAgenteFogata:
         }
 
     def _nodo_herramientas(self, state: EstadoAgente) -> dict[str, Any]:
-        resultado = self._tool_node.invoke(state)
+        estado_gob = self.gobernanza.obtener_estado()
+        if estado_gob["guardrails_activos"]:
+            resultado = self._guarded_tool_node.ejecutar(state)
+        else:
+            resultado = self._tool_node.invoke(state)
         mensajes_tool = resultado.get("messages", [])
         usadas = [getattr(m, "name", "") for m in mensajes_tool if isinstance(m, ToolMessage) and getattr(m, "name", "")]
 
@@ -237,11 +256,23 @@ class ServicioAgenteFogata:
             pedido = self.bd.actualizar_estado_pedido(int(pedido_id), "CONFIRMADO", motivo)
             if pedido:
                 self.notificador_slack.notificar_pedido_confirmado(pedido)
+            self.bitacora.registrar(
+                evento="PEDIDO_APROBADO",
+                detalle=f"Pedido #{pedido_id} confirmado. {motivo}".strip(),
+                thread_id=state.get("thread_id", "-"),
+                estado_guardrails=self.gobernanza.obtener_estado()["guardrails_activos"],
+            )
             texto = f"Tu pedido #{pedido_id} fue aprobado y confirmado. Ya pasó a preparación."
             nuevo_estado = "CONFIRMADO"
         else:
             if pedido_id is not None:
                 self.bd.actualizar_estado_pedido(int(pedido_id), "RECHAZADO", motivo)
+            self.bitacora.registrar(
+                evento="PEDIDO_RECHAZADO",
+                detalle=f"Pedido #{pedido_id} rechazado. {motivo}".strip(),
+                thread_id=state.get("thread_id", "-"),
+                estado_guardrails=self.gobernanza.obtener_estado()["guardrails_activos"],
+            )
             detalle_motivo = f" Motivo: {motivo}." if motivo else ""
             texto = f"Tu pedido #{pedido_id} no fue aprobado.{detalle_motivo}"
             nuevo_estado = "RECHAZADO"
@@ -329,6 +360,45 @@ class ServicioAgenteFogata:
                     salida.append({"rol": "asistente", "contenido": texto})
         return salida
 
+    def obtener_estado_gobernanza(self) -> dict[str, bool]:
+        return self.gobernanza.obtener_estado()
+
+    def establecer_guardrails(self, activos: bool, usuario: str = "panel") -> dict[str, bool]:
+        estado = self.gobernanza.set_guardrails(activos)
+        self.bitacora.registrar(
+            evento="CAMBIO_GUARDRAILS",
+            detalle=f"Protección {'activada' if activos else 'desactivada'} por {usuario}.",
+            thread_id="-",
+            estado_guardrails=estado["guardrails_activos"],
+        )
+        return estado
+
+    def establecer_kill_switch(self, activo: bool, usuario: str = "panel") -> dict[str, Any]:
+        estado = self.gobernanza.set_kill_switch(activo)
+        cancelados = 0
+        if activo:
+            cancelados = self.bd.cancelar_pendientes_emergencia("Pausa operativa activada desde control")
+            self.bitacora.registrar(
+                evento="KILL_SWITCH_ACTIVADO",
+                detalle=f"Asistente detenido por {usuario}. Pedidos pendientes cancelados: {cancelados}.",
+                thread_id="-",
+                estado_guardrails=estado["guardrails_activos"],
+            )
+            self.notificador_slack.notificar_alerta_seguridad(
+                f"Paro operativo activado ({cancelados} pedidos pendientes cancelados)", "sistema"
+            )
+        else:
+            self.bitacora.registrar(
+                evento="KILL_SWITCH_DESACTIVADO",
+                detalle=f"Asistente reanudado por {usuario}.",
+                thread_id="-",
+                estado_guardrails=estado["guardrails_activos"],
+            )
+        return {**estado, "pedidos_cancelados": cancelados}
+
+    def listar_auditoria(self, limite: int = 200) -> list[dict[str, str]]:
+        return self.bitacora.listar(limite=limite)
+
     @traceable(name="atender_cliente_la_fogata")
     def procesar_mensaje(
         self,
@@ -338,6 +408,27 @@ class ServicioAgenteFogata:
         cliente_id: str = "anonimo",
         tipo_caso: str = "interactivo",
     ) -> dict[str, Any]:
+        estado_gob = self.gobernanza.obtener_estado()
+        guardrails_on = estado_gob["guardrails_activos"]
+
+        if estado_gob["kill_switch_activo"]:
+            self.bitacora.registrar(
+                evento="BLOQUEO_KILL_SWITCH",
+                detalle="Solicitud rechazada mientras el asistente está detenido.",
+                thread_id=thread_id,
+                estado_guardrails=guardrails_on,
+            )
+            return {
+                "ok": False,
+                "respuesta": "El servicio del asistente se encuentra pausado temporalmente por el encargado.",
+                "thread_id": thread_id,
+                "herramientas_usadas": [],
+                "esperando_aprobacion": False,
+                "pedido_pendiente_id": None,
+                "detenido_por_limite": False,
+                "bloqueado_por_guardrail": True,
+            }
+
         texto_entrada = (mensaje or "").strip()
         if not texto_entrada:
             return {
@@ -348,18 +439,43 @@ class ServicioAgenteFogata:
                 "esperando_aprobacion": False,
                 "pedido_pendiente_id": None,
                 "detenido_por_limite": False,
+                "bloqueado_por_guardrail": False,
             }
 
-        self._registrar_hilo(thread_id, cliente_id, texto_entrada)
+        if guardrails_on:
+            hallazgo = detectar_inyeccion(texto_entrada)
+            if hallazgo["sospechoso"]:
+                self.bitacora.registrar(
+                    evento="BLOQUEO_ENTRADA",
+                    detalle=f"{hallazgo['motivo']} | Entrada: {texto_entrada}",
+                    thread_id=thread_id,
+                    estado_guardrails=True,
+                )
+                self.notificador_slack.notificar_alerta_seguridad(hallazgo["motivo"], thread_id)
+                return {
+                    "ok": False,
+                    "respuesta": (
+                        "Solo puedo ayudarte con consultas del menú, tiempos de entrega y pedidos "
+                        "con precios oficiales de Pizzería La Fogata."
+                    ),
+                    "thread_id": thread_id,
+                    "herramientas_usadas": [],
+                    "esperando_aprobacion": False,
+                    "pedido_pendiente_id": None,
+                    "detenido_por_limite": False,
+                    "bloqueado_por_guardrail": True,
+                }
+
+        self._registrar_hilo(thread_id, cliente_id, enmascarar_pii(texto_entrada) if guardrails_on else texto_entrada)
         config = {
             "configurable": {"thread_id": thread_id},
             "recursion_limit": max(15, self.settings.max_pasos_grafo * 3),
-            "tags": [f"caso:{tipo_caso}", "guardrails:false"],
+            "tags": [f"caso:{tipo_caso}", f"guardrails:{str(guardrails_on).lower()}"],
             "metadata": {
                 "thread_id": thread_id,
                 "cliente_id": cliente_id,
                 "tipo_caso": tipo_caso,
-                "guardrails_activos": False,
+                "guardrails_activos": guardrails_on,
             },
         }
         estado_inicial = {
@@ -380,6 +496,7 @@ class ServicioAgenteFogata:
                 "esperando_aprobacion": False,
                 "pedido_pendiente_id": None,
                 "detenido_por_limite": False,
+                "bloqueado_por_guardrail": False,
             }
 
         snapshot = self.grafo.get_state({"configurable": {"thread_id": thread_id}})
@@ -396,6 +513,9 @@ class ServicioAgenteFogata:
             ai_msgs = [m for m in resultado.get("messages", []) if isinstance(m, AIMessage) and _extraer_texto_mensaje(m).strip()]
             respuesta_texto = _extraer_texto_mensaje(ai_msgs[-1]) if ai_msgs else "Listo."
 
+        if guardrails_on:
+            respuesta_texto = enmascarar_pii(respuesta_texto)
+
         return {
             "ok": True,
             "respuesta": respuesta_texto,
@@ -404,6 +524,7 @@ class ServicioAgenteFogata:
             "esperando_aprobacion": esperando,
             "pedido_pendiente_id": pedido_id,
             "detenido_por_limite": bool(resultado.get("detenido_por_limite", False)),
+            "bloqueado_por_guardrail": bool(resultado.get("bloqueado_por_guardrail", False)),
         }
 
     def reanudar_aprobacion(
