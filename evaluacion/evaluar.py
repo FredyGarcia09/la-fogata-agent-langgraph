@@ -20,6 +20,8 @@ CRITERIO_LLM_AS_JUDGE = (
 
 def cargar_casos_csv(csv_path: Path | str) -> list[dict[str, str]]:
     ruta = Path(csv_path)
+    if not ruta.exists():
+        ruta = RAIZ / ruta
     with ruta.open("r", encoding="utf-8-sig", newline="") as fh:
         return [dict(fila) for fila in csv.DictReader(fh)]
 

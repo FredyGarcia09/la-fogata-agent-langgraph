@@ -41,7 +41,7 @@
     toast.innerHTML = `
       <div class="d-flex">
         <div class="toast-body">${escapeHtml(mensaje)}</div>
-        <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast"></button>
+        <button type="button" class="btn-close btn-close-white me-2 m-auto" data-bs-dismiss="toast" aria-label="Cerrar notificación"></button>
       </div>`;
     cont.appendChild(toast);
     const bsToast = new bootstrap.Toast(toast, { delay: 3500 });
@@ -203,11 +203,14 @@
       tablaPedidos.rows.add(filas);
       tablaPedidos.draw();
     }
-
-    document.querySelectorAll(".ver-pedido").forEach((btn) => {
-      btn.addEventListener("click", () => abrirModalPedido(Number(btn.dataset.id)));
-    });
   }
+
+  document.getElementById("tabla-pedidos").addEventListener("click", (e) => {
+    const btn = e.target.closest(".ver-pedido");
+    if (btn) {
+      abrirModalPedido(Number(btn.dataset.id));
+    }
+  });
 
   async function abrirModalPedido(id) {
     const res = await fetch(`/api/pedidos/${id}`);
@@ -316,15 +319,19 @@
 
   switchProteccion.addEventListener("change", async () => {
     const activos = switchProteccion.checked;
-    const res = await fetch("/api/gobernanza/guardrails", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ activos }),
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch("/api/gobernanza/guardrails", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activos }),
+      });
+      if (!res.ok) throw new Error("fail");
       actualizarUIGobernanza(await res.json());
       mostrarToast(activos ? "Protección activada." : "Protección desactivada.", activos ? "success" : "warning");
       await cargarAuditoria();
+    } catch {
+      switchProteccion.checked = !activos;
+      mostrarToast("No se pudo actualizar la configuración.", "danger");
     }
   });
 
@@ -333,30 +340,37 @@
       modalConfirmarParo.show();
       return;
     }
-    const res = await fetch("/api/gobernanza/kill-switch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ activo: false }),
-    });
-    if (res.ok) {
+    try {
+      const res = await fetch("/api/gobernanza/kill-switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activo: false }),
+      });
+      if (!res.ok) throw new Error("fail");
       actualizarUIGobernanza(await res.json());
       mostrarToast("Asistente reanudado.", "success");
       await cargarAuditoria();
+    } catch {
+      mostrarToast("No se pudo reanudar el asistente.", "danger");
     }
   });
 
   document.getElementById("btn-confirmar-paro").addEventListener("click", async () => {
-    const res = await fetch("/api/gobernanza/kill-switch", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ activo: true }),
-    });
-    modalConfirmarParo.hide();
-    if (res.ok) {
+    try {
+      const res = await fetch("/api/gobernanza/kill-switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ activo: true }),
+      });
+      modalConfirmarParo.hide();
+      if (!res.ok) throw new Error("fail");
       actualizarUIGobernanza(await res.json());
       mostrarToast("Asistente detenido y pedidos pendientes cancelados.", "danger");
       await cargarPedidos();
       await cargarAuditoria();
+    } catch {
+      modalConfirmarParo.hide();
+      mostrarToast("No se pudo detener el asistente.", "danger");
     }
   });
 

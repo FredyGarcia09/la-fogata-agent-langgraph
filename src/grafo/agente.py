@@ -1,6 +1,7 @@
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,8 @@ from src.herramientas.preferencias import (
 )
 from src.herramientas.slack import NotificadorSlack
 from src.rag import IndiceConocimiento
+
+logger = logging.getLogger(__name__)
 
 
 def _configurar_langsmith(settings: Settings) -> None:
@@ -90,47 +93,51 @@ class ServicioAgenteFogata:
         self.bitacora = BitacoraAuditoria(settings.auditoria_csv_path)
 
         self._stack = ExitStack()
-        self.checkpointer = self._stack.enter_context(
-            SqliteSaver.from_conn_string(str(settings.checkpoints_db_path))
-        )
-        self.checkpointer.setup()
-
-        self.store = self._stack.enter_context(
-            SqliteStore.from_conn_string(str(settings.store_db_path))
-        )
-        self.store.setup()
-
-        embedder = None
-        if settings.google_api_key:
-            embedder = GoogleGenerativeAIEmbeddings(
-                model=settings.gemini_embedding_model,
-                google_api_key=settings.google_api_key,
+        try:
+            self.checkpointer = self._stack.enter_context(
+                SqliteSaver.from_conn_string(str(settings.checkpoints_db_path))
             )
+            self.checkpointer.setup()
 
-        self.indice_rag = IndiceConocimiento(
-            conocimiento_dir=settings.conocimiento_dir,
-            indice_path=settings.indice_rag_path,
-            embedder=embedder,
-        )
-        self.indice_rag.construir_o_cargar()
+            self.store = self._stack.enter_context(
+                SqliteStore.from_conn_string(str(settings.store_db_path))
+            )
+            self.store.setup()
 
-        self.tools = [
-            *crear_herramientas_pedidos(self.bd),
-            crear_herramienta_conocimiento(self.indice_rag),
-            crear_herramienta_clima(settings),
-            *crear_herramientas_preferencias(self.store),
-        ]
-        self._tool_node = ToolNode(self.tools)
-        self._guarded_tool_node = GuardedToolNode(
-            tools=self.tools,
-            bd=self.bd,
-            bitacora=self.bitacora,
-            notificador_slack=self.notificador_slack,
-        )
-        self._llm_externo = llm
-        self._llm_con_tools = self._construir_llm_con_tools(llm)
-        self.grafo = self._compilar_grafo()
-        self._hilos_path = settings.datos_dir / "hilos.json"
+            embedder = None
+            if settings.google_api_key:
+                embedder = GoogleGenerativeAIEmbeddings(
+                    model=settings.gemini_embedding_model,
+                    google_api_key=settings.google_api_key,
+                )
+
+            self.indice_rag = IndiceConocimiento(
+                conocimiento_dir=settings.conocimiento_dir,
+                indice_path=settings.indice_rag_path,
+                embedder=embedder,
+            )
+            self.indice_rag.construir_o_cargar()
+
+            self.tools = [
+                *crear_herramientas_pedidos(self.bd),
+                crear_herramienta_conocimiento(self.indice_rag),
+                crear_herramienta_clima(settings),
+                *crear_herramientas_preferencias(self.store),
+            ]
+            self._tool_node = ToolNode(self.tools)
+            self._guarded_tool_node = GuardedToolNode(
+                tools=self.tools,
+                bd=self.bd,
+                bitacora=self.bitacora,
+                notificador_slack=self.notificador_slack,
+            )
+            self._llm_externo = llm
+            self._llm_con_tools = self._construir_llm_con_tools(llm)
+            self.grafo = self._compilar_grafo()
+            self._hilos_path = settings.datos_dir / "hilos.json"
+        except Exception:
+            self._stack.close()
+            raise
 
     def _construir_llm_con_tools(self, llm: Any | None) -> Any | None:
         if llm is not None:
@@ -184,10 +191,19 @@ class ServicioAgenteFogata:
     def _nodo_cargar_contexto(self, state: EstadoAgente) -> dict[str, Any]:
         cliente_id = state.get("cliente_id") or "anonimo"
         prefs = leer_preferencias_store(self.store, cliente_id)
+        pedido_id = state.get("pedido_pendiente_id")
+        estado_apr = state.get("estado_aprobacion", "")
+        if pedido_id is not None:
+            pedido_actual = self.bd.obtener_pedido(int(pedido_id))
+            if not pedido_actual or pedido_actual["estado"] != "PENDIENTE":
+                pedido_id = None
+                estado_apr = pedido_actual["estado"] if pedido_actual else ""
         return {
             "preferencias_cliente": prefs,
             "pasos": 0,
             "max_pasos": state.get("max_pasos") or self.settings.max_pasos_grafo,
+            "pedido_pendiente_id": pedido_id,
+            "estado_aprobacion": estado_apr,
             "detenido_por_limite": False,
             "bloqueado_por_guardrail": False,
         }
@@ -337,27 +353,33 @@ class ServicioAgenteFogata:
                     "actualizado_en": ahora,
                 },
             )
-        self._hilos_path.write_text(json.dumps(hilos, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp = self._hilos_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(hilos, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self._hilos_path)
 
     def listar_hilos(self) -> list[dict[str, Any]]:
         if not self._hilos_path.exists():
             return []
         try:
-            return json.loads(self._hilos_path.read_text(encoding="utf-8"))
-        except Exception:
+            data = json.loads(self._hilos_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception as exc:
+            logger.warning("No se pudo leer hilos.json: %s", exc)
             return []
 
     def obtener_historial_hilo(self, thread_id: str) -> list[dict[str, str]]:
         estado = self.grafo.get_state({"configurable": {"thread_id": thread_id}})
         mensajes = estado.values.get("messages", []) if estado and estado.values else []
+        guardrails_on = self.gobernanza.obtener_estado()["guardrails_activos"]
         salida: list[dict[str, str]] = []
         for m in mensajes:
             if isinstance(m, HumanMessage):
-                salida.append({"rol": "usuario", "contenido": _extraer_texto_mensaje(m)})
+                txt = _extraer_texto_mensaje(m)
+                salida.append({"rol": "usuario", "contenido": enmascarar_pii(txt) if guardrails_on else txt})
             elif isinstance(m, AIMessage):
                 texto = _extraer_texto_mensaje(m)
                 if texto.strip():
-                    salida.append({"rol": "asistente", "contenido": texto})
+                    salida.append({"rol": "asistente", "contenido": enmascarar_pii(texto) if guardrails_on else texto})
         return salida
 
     def obtener_estado_gobernanza(self) -> dict[str, bool]:
@@ -485,12 +507,16 @@ class ServicioAgenteFogata:
             "max_pasos": self.settings.max_pasos_grafo,
         }
 
+        estado_previo = self.grafo.get_state({"configurable": {"thread_id": thread_id}})
+        herramientas_previas = len(estado_previo.values.get("herramientas_usadas", [])) if estado_previo and estado_previo.values else 0
+
         try:
             resultado = self.grafo.invoke(estado_inicial, config=config)
         except Exception as exc:
+            logger.warning("Error ejecutando grafo en hilo %s: %s", thread_id, exc)
             return {
                 "ok": False,
-                "respuesta": f"No se pudo completar tu solicitud en este momento: {exc}",
+                "respuesta": "No se pudo completar tu solicitud en este momento. Por favor, intenta de nuevo.",
                 "thread_id": thread_id,
                 "herramientas_usadas": [],
                 "esperando_aprobacion": False,
@@ -502,7 +528,8 @@ class ServicioAgenteFogata:
         snapshot = self.grafo.get_state({"configurable": {"thread_id": thread_id}})
         esperando = bool(snapshot.next)
         pedido_id = resultado.get("pedido_pendiente_id")
-        herramientas = list(dict.fromkeys(resultado.get("herramientas_usadas") or []))
+        todas_herramientas = resultado.get("herramientas_usadas") or []
+        herramientas = list(dict.fromkeys(todas_herramientas[herramientas_previas:]))
 
         if esperando and pedido_id is not None:
             respuesta_texto = (
