@@ -1,0 +1,26 @@
+# Entornos virtuales y Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Secretos y configuración local
+.env
+.env.local
+
+# Especificaciones internas del proyecto
+.specs/
+
+# Datos generados en tiempo de ejecución
+datos/*
+!datos/.gitkeep
+
+# Sistema operativo y editores
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
