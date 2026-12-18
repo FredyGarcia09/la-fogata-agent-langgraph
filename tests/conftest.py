@@ -17,7 +17,7 @@ def settings_prueba(tmp_path: Path) -> Settings:
     datos_dir.mkdir(parents=True, exist_ok=True)
     return Settings(
         google_api_key="",
-        gemini_model="gemini-4-hydrogen",
+        gemini_model="gemini-3.1-flash-lite",
         gemini_embedding_model="gemini-embedding-001",
         mcp_weather_url="https://open-meteo.caseyjhand.com/mcp",
         mcp_weather_backup_url="https://mcp.mcpbundles.com/bundle/open-meteo",

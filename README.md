@@ -59,7 +59,7 @@ Edita `.env` y pega al menos tu `GOOGLE_API_KEY`.
 
 - **Google AI Studio (Gemini)**:
   - Crea tu llave en <https://aistudio.google.com/apikey>.
-  - Modelos gratuitos configurados por defecto: `GEMINI_MODEL=gemini-4-hydrogen` (alternativa: `gemini-3.8-flash`) y `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`.
+  - Modelos gratuitos verificados y configurados por defecto: `GEMINI_MODEL=gemini-3.1-flash-lite` (alternativa rápida: `gemini-3.5-flash-lite`; `gemini-4-hydrogen` y `gemini-3.8-flash` figuran en el catálogo pero pueden exceder el tiempo límite en capa gratuita) y `GEMINI_EMBEDDING_MODEL=gemini-embedding-001`.
   - Si deseas verificar qué modelos están disponibles para tu cuenta:
     ```bash
     python -c "import os; from dotenv import load_dotenv; from google import genai; load_dotenv(); c=genai.Client(api_key=os.getenv('GOOGLE_API_KEY')); print([m.name for m in c.models.list()])"

@@ -82,7 +82,86 @@ def test_clima_mcp_ambos_caidos_degradado(settings_prueba):
     assert res["ok"] is False
     assert res["degradado"] is True
     assert res["minutos_estimados"] == 30
+    assert "30 minutos" in res["mensaje"]
     assert "30 a 45 minutos" in res["mensaje"]
+    assert any("RuntimeError" in err and "Servicio caído" in err for err in res["errores"])
+
+
+def test_clima_mcp_respaldo_usa_args_schema(settings_prueba):
+    llamadas_args = []
+
+    class ToolRespaldoEsquema:
+        def __init__(self, name, args_schema, payload):
+            self.name = name
+            self.args_schema = args_schema
+            self.payload = payload
+
+        async def ainvoke(self, args):
+            llamadas_args.append((self.name, args))
+            return json.dumps(self.payload)
+
+    class ClienteRespaldo:
+        def __init__(self, schema):
+            self.schema = schema
+
+        async def get_tools(self):
+            return [
+                ToolRespaldoEsquema(
+                    "weather_forecast",
+                    self.schema,
+                    {"current": {"temperature_2m": 21.0, "precipitation": 0.0, "weather_code": 1, "wind_speed_10m": 5.0}},
+                )
+            ]
+
+    # Esquema con lat/lon/current (string)
+    esquema_lat_lon = {
+        "type": "object",
+        "properties": {
+            "lat": {"type": "number"},
+            "lon": {"type": "number"},
+            "current": {"type": "string"},
+        },
+        "required": ["lat", "lon"],
+    }
+
+    def factory_lat_lon(url):
+        if url == settings_prueba.mcp_weather_url:
+            return ClienteMCPFalso(error=TimeoutError("Timeout primario"))
+        return ClienteRespaldo(esquema_lat_lon)
+
+    res1 = consultar_clima_uriangato(settings_prueba, client_factory=factory_lat_lon)
+    assert res1["ok"] is True
+    assert res1["fuente"] == "respaldo"
+    assert llamadas_args[-1][1]["lat"] == 20.1419
+    assert llamadas_args[-1][1]["lon"] == -101.1794
+    assert isinstance(llamadas_args[-1][1]["current"], str)
+
+    # Esquema con city
+    esquema_city = {
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+        "required": ["city"],
+    }
+    res2 = consultar_clima_uriangato(
+        settings_prueba,
+        client_factory=lambda u: ClienteMCPFalso(error=TimeoutError("x")) if u == settings_prueba.mcp_weather_url else ClienteRespaldo(esquema_city),
+    )
+    assert res2["ok"] is True
+    assert llamadas_args[-1][1] == {"city": "Uriangato"}
+
+    # Esquema con campo requerido desconocido -> falla limpiamente y cae en degradado
+    esquema_invalido = {
+        "type": "object",
+        "properties": {"api_secret": {"type": "string"}},
+        "required": ["api_secret"],
+    }
+    res3 = consultar_clima_uriangato(
+        settings_prueba,
+        client_factory=lambda u: ClienteMCPFalso(error=TimeoutError("x")) if u == settings_prueba.mcp_weather_url else ClienteRespaldo(esquema_invalido),
+    )
+    assert res3["ok"] is False
+    assert res3["degradado"] is True
+    assert any("api_secret" in e for e in res3["errores"])
 
 
 def test_clima_mcp_formato_markdown_real(settings_prueba):

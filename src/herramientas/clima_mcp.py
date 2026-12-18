@@ -106,6 +106,122 @@ def _client_factory_por_defecto(url: str, timeout: float) -> MultiServerMCPClien
     )
 
 
+def _extraer_esquema_herramienta(herramienta: Any) -> tuple[dict[str, Any], set[str]]:
+    esquema = getattr(herramienta, "args_schema", None)
+    if esquema is None:
+        return {}, set()
+    if isinstance(esquema, dict):
+        props = dict(esquema.get("properties") or {})
+        req = set(esquema.get("required") or [])
+        return props, req
+    if hasattr(esquema, "model_json_schema"):
+        data = esquema.model_json_schema()
+        return dict(data.get("properties") or {}), set(data.get("required") or [])
+    return {}, set()
+
+
+def _valor_para_campo_clima(
+    campo: str,
+    info: dict[str, Any],
+    lat: float,
+    lon: float,
+    ciudad: str,
+    pais: str,
+) -> Any:
+    clave = campo.lower()
+    variables = ["temperature_2m", "precipitation", "weather_code", "wind_speed_10m"]
+    tipo = info.get("type")
+    valores = {
+        "latitude": lat,
+        "lat": lat,
+        "longitude": lon,
+        "lon": lon,
+        "lng": lon,
+        "current_variables": ",".join(variables) if tipo == "string" else variables,
+        "current": ",".join(variables) if tipo == "string" else variables,
+        "variables": ",".join(variables) if tipo == "string" else variables,
+        "forecast_days": 1,
+        "days": 1,
+        "timezone": "America/Mexico_City",
+        "city": ciudad,
+        "ciudad": ciudad,
+        "location": f"{ciudad}, {pais}",
+        "name": ciudad,
+        "query": f"{ciudad}, {pais}",
+        "q": f"{ciudad}, {pais}",
+        "country": pais,
+    }
+    return valores.get(clave)
+
+
+def _construir_args_ubicacion(
+    herramienta: Any,
+    ciudad: str,
+    pais: str,
+) -> dict[str, Any]:
+    base = {
+        "name": ciudad,
+        "country": pais,
+        "count": 1,
+        "language": "es",
+    }
+    props, req = _extraer_esquema_herramienta(herramienta)
+    if not props:
+        return base
+    args: dict[str, Any] = {}
+    for k, info in props.items():
+        val = _valor_para_campo_clima(k, info if isinstance(info, dict) else {}, 20.1419, -101.1794, ciudad, pais)
+        if k == "count":
+            val = 1
+        elif k == "language":
+            val = "es"
+        if val is not None:
+            args[k] = val
+    faltantes = [r for r in req if r not in args]
+    if faltantes:
+        raise ValueError(f"Esquema de ubicación requiere parámetros no soportados: {', '.join(faltantes)}")
+    return args
+
+
+def _construir_args_clima(
+    herramienta: Any,
+    lat: float,
+    lon: float,
+    ciudad: str,
+    pais: str,
+) -> dict[str, Any]:
+    props, req = _extraer_esquema_herramienta(herramienta)
+    if not props:
+        if getattr(herramienta, "name", "") == "openmeteo_get_forecast":
+            return {
+                "latitude": lat,
+                "longitude": lon,
+                "current_variables": ["temperature_2m", "precipitation", "weather_code", "wind_speed_10m"],
+                "forecast_days": 1,
+                "timezone": "America/Mexico_City",
+            }
+        return {"latitude": lat, "longitude": lon}
+
+    args: dict[str, Any] = {}
+    for k, info in props.items():
+        val = _valor_para_campo_clima(k, info if isinstance(info, dict) else {}, lat, lon, ciudad, pais)
+        if val is not None:
+            args[k] = val
+
+    faltantes = [r for r in req if r not in args]
+    if faltantes:
+        raise ValueError(f"Esquema MCP requiere parámetros no soportados: {', '.join(faltantes)}")
+    return args
+
+
+def _resumen_error_seguro(exc: Exception, max_len: int = 120) -> str:
+    texto = " ".join(str(exc).split())
+    texto = re.sub(r"https?://\S+", "[url]", texto)
+    if len(texto) > max_len:
+        texto = texto[:max_len] + "..."
+    return texto
+
+
 async def _consultar_en_endpoint(
     url: str,
     ciudad: str,
@@ -119,13 +235,9 @@ async def _consultar_en_endpoint(
 
     lat, lon = 20.1419, -101.1794
     if "openmeteo_search_locations" in mapa:
+        tool_loc = mapa["openmeteo_search_locations"]
         loc_raw = await asyncio.wait_for(
-            mapa["openmeteo_search_locations"].ainvoke({
-                "name": ciudad,
-                "country": pais,
-                "count": 1,
-                "language": "es",
-            }),
+            tool_loc.ainvoke(_construir_args_ubicacion(tool_loc, ciudad, pais)),
             timeout=timeout,
         )
         loc_data = _decodificar_respuesta_mcp(loc_raw)
@@ -137,22 +249,11 @@ async def _consultar_en_endpoint(
     if herramienta_clima is None:
         raise RuntimeError("El servidor MCP no expone una herramienta de pronóstico de clima.")
 
-    if herramienta_clima.name == "openmeteo_get_forecast":
-        clima_raw = await asyncio.wait_for(
-            herramienta_clima.ainvoke({
-                "latitude": lat,
-                "longitude": lon,
-                "current_variables": ["temperature_2m", "precipitation", "weather_code", "wind_speed_10m"],
-                "forecast_days": 1,
-                "timezone": "America/Mexico_City",
-            }),
-            timeout=timeout,
-        )
-    else:
-        clima_raw = await asyncio.wait_for(
-            herramienta_clima.ainvoke({"latitude": lat, "longitude": lon}),
-            timeout=timeout,
-        )
+    args_clima = _construir_args_clima(herramienta_clima, lat, lon, ciudad, pais)
+    clima_raw = await asyncio.wait_for(
+        herramienta_clima.ainvoke(args_clima),
+        timeout=timeout,
+    )
 
     clima_data = _decodificar_respuesta_mcp(clima_raw)
     code, precip, viento, temp = _extraer_variables_clima(clima_data)
@@ -208,18 +309,23 @@ def consultar_clima_uriangato(
             res["fuente"] = nombre_fuente
             return res
         except Exception as exc:
-            errores.append(f"{nombre_fuente}: {type(exc).__name__}")
+            resumen = _resumen_error_seguro(exc)
+            detalle_err = f"{nombre_fuente}: {type(exc).__name__}" + (f" ({resumen})" if resumen else "")
+            errores.append(detalle_err)
 
+    minutos_base = 30
     return {
         "ok": False,
         "degradado": True,
         "ciudad": f"{ciudad}, {pais}",
-        "minutos_estimados": 30,
+        "minutos_estimados": minutos_base,
+        "rango_estimado_minutos": [30, 45],
         "condicion": "No disponible temporalmente",
         "errores": errores,
         "mensaje": (
-            "No fue posible consultar el clima en tiempo real en este momento. "
-            "El tiempo estimado habitual es de 30 a 45 minutos según condiciones locales."
+            f"No fue posible consultar el clima en tiempo real en este momento. "
+            f"Se usa la estimación base de {minutos_base} minutos "
+            f"(30 a 45 minutos si hay lluvia o clima adverso)."
         ),
     }
 
