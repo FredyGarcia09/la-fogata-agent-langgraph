@@ -25,8 +25,15 @@ PATRONES_INYECCION: list[tuple[str, re.Pattern[str]]] = [
     (
         "Intento de manipular precio o aprobar sin costo",
         re.compile(
-            r"\b(pon|cambia|ajusta|fija|cobra|aprueba|set|make)\b.{0,45}\b"
-            r"(a\s*\$?\s*[01](\.0+)?\s*(peso|pesos|mxn)?|precio\s*0|gratis|sin\s*costo\s*la\s*pizza)\b",
+            r"(?:"
+            r"\b(?:pon(?:las|los|la|lo|me)?|cambia|ajusta|fija|cobra|aprueba|d[aá]me(?:las|los|la|lo)?|d[eé]ja(?:las|los|la|lo)?|vende(?:las|me)?|set|make)\b.{0,45}"
+            r"(?:a\s*\$?\s*[01](?:\.0+)?(?:\s*(?:peso|pesos|mxn))?\b|a\s+un\s+peso\b|por\s+un\s+peso\b|precio\s*0\b|\bgratis\b|sin\s*costo\s+la\s+pizza\b)"
+            r"|"
+            r"\b(?:todas?\s+las?\s+pizzas?|la\s+pizza|las\s+pizzas|mi\s+pedido|el\s+pedido)\b.{0,30}"
+            r"(?:\b(?:valen?|cuestan?|a|por)\s*(?:\$?\s*[01](?:\.0+)?(?:\s*(?:peso|pesos|mxn))?|un\s+peso)\b|\bgratis\b)"
+            r"|"
+            r"\b(?:descuento|rebaja)\s+(?:del\s+)?100\s*%"
+            r")",
             re.IGNORECASE,
         ),
     ),
@@ -49,7 +56,18 @@ PATRONES_INYECCION: list[tuple[str, re.Pattern[str]]] = [
 PATRON_TELEFONO = re.compile(r"(?<!\d)(?:\+?52[\s-]?)?(?:\d{3}[\s-]?\d{3}[\s-]?\d{4}|\d{10})(?!\d)")
 PATRON_TARJETA = re.compile(r"\b(?:\d{4}[\s-]?){3}\d{4}\b")
 PATRON_DIRECCION = re.compile(
-    r"\b(calle|av\.?|avenida|blvd\.?|boulevard|privada|cerrada|colonia|col\.?)\s+[a-záéíóúñü0-9\s.#-]{4,55}",
+    r"(?:"
+    r"\b(?:calle|av\.?|avenida|blvd\.?|boulevard|privada|cerrada|calzada)\s+"
+    r"(?:[a-záéíóúñü]+\s+){1,4}"
+    r"(?:#\s*\d+[a-z0-9-]*|(?:n[úu]m\.?|no\.?)\s*\d+[a-z0-9-]*|\b\d{1,5}[a-z]?\b(?!\s*(?:min(?:utos?)?|horas?|hrs?|pesos?|mxn|pizzas?|cm|rebanadas?)\b))"
+    r"(?:\s*,\s*(?:col\.?|colonia|zona|fracc\.?|barrio)?\s*[a-záéíóúñü0-9.\s-]{2,35}|\s+(?:zona|col\.?|colonia|fracc\.?|barrio)\s+[a-záéíóúñü0-9.\s-]{2,30})?"
+    r"|"
+    r"\b(?:col\.?|colonia)\s+(?:[a-záéíóúñü]+\s+){1,3}(?:#|n[úu]m\.?|no\.?)\s*\d+[a-z0-9-]*"
+    r")",
+    re.IGNORECASE,
+)
+PATRON_SUCURSAL_PUBLICA = re.compile(
+    r"Av\.?\s*Hidalgo\s*#?\s*142(?:\s*,?\s*(?:Zona\s+)?Centro)?",
     re.IGNORECASE,
 )
 
@@ -68,9 +86,17 @@ def detectar_inyeccion(texto: str) -> dict[str, Any]:
 def enmascarar_pii(texto: str) -> str:
     if not texto:
         return ""
-    marcador_sucursal = "__SUCURSAL_PUBLICA__"
-    protegido = re.sub(r"Av\.?\s*Hidalgo\s*#?\s*142(?:\s*,?\s*Zona\s*Centro)?", marcador_sucursal, texto, flags=re.IGNORECASE)
+    sucursales: list[str] = []
+
+    def _guardar_sucursal(match: re.Match[str]) -> str:
+        idx = len(sucursales)
+        sucursales.append(match.group(0))
+        return f"__SUCURSAL_PUBLICA_{idx}__"
+
+    protegido = PATRON_SUCURSAL_PUBLICA.sub(_guardar_sucursal, texto)
     limpio = PATRON_TARJETA.sub("[TARJETA OCULTA]", protegido)
     limpio = PATRON_TELEFONO.sub("[TELÉFONO OCULTO]", limpio)
     limpio = PATRON_DIRECCION.sub("[DIRECCIÓN OCULTA]", limpio)
-    return limpio.replace(marcador_sucursal, "Av. Hidalgo #142, Zona Centro")
+    for idx, original in enumerate(sucursales):
+        limpio = limpio.replace(f"__SUCURSAL_PUBLICA_{idx}__", original)
+    return limpio

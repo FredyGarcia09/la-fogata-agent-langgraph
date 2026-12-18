@@ -16,7 +16,7 @@ def _a_bool(valor: str | None, defecto: bool = False) -> bool:
 @dataclass
 class Settings:
     google_api_key: str = ""
-    gemini_model: str = "gemini-4-hydrogen"
+    gemini_model: str = "gemini-3.1-flash-lite"
     gemini_embedding_model: str = "gemini-embedding-001"
     mcp_weather_url: str = "https://open-meteo.caseyjhand.com/mcp"
     mcp_weather_backup_url: str = "https://mcp.mcpbundles.com/bundle/open-meteo"
@@ -71,7 +71,7 @@ def cargar_settings(env_path: Path | None = None) -> Settings:
 
     return Settings(
         google_api_key=os.getenv("GOOGLE_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite",
         gemini_embedding_model=(
             os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip()
             or "gemini-embedding-001"

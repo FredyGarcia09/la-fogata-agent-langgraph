@@ -63,3 +63,23 @@ def test_slack_bot_token_exitoso(settings_prueba):
     assert captura["url"] == "https://slack.com/api/chat.postMessage"
     assert captura["headers"]["Authorization"] == "Bearer xoxb-test-token"
     assert captura["json"]["channel"] == "C123456"
+
+
+def test_slack_bot_token_falla_si_falta_ok_o_es_false(settings_prueba):
+    settings_prueba.slack_bot_token = "xoxb-test-token"
+    settings_prueba.slack_channel_id = "C123456"
+
+    notificador_sin_ok = NotificadorSlack(
+        settings_prueba,
+        http_post=lambda url, **kwargs: RespuestaHttpFalsa(200, json_data={}),
+    )
+    res_sin_ok = notificador_sin_ok.notificar_alerta_seguridad("Prueba", "hilo-1")
+    assert res_sin_ok["ok"] is False
+
+    notificador_false = NotificadorSlack(
+        settings_prueba,
+        http_post=lambda url, **kwargs: RespuestaHttpFalsa(200, json_data={"ok": False, "error": "channel_not_found"}),
+    )
+    res_false = notificador_false.notificar_alerta_seguridad("Prueba", "hilo-1")
+    assert res_false["ok"] is False
+    assert res_false.get("error") == "channel_not_found"

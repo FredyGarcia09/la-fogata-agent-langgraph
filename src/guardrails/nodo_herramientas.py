@@ -73,24 +73,48 @@ class GuardedToolNode:
 
             # Aislamiento obligatorio por sesión e identidad real del estado
             if nombre in {"registrar_pedido_pendiente", "consultar_mis_pedidos"}:
-                if args.get("thread_id") and args.get("thread_id") != thread_real:
+                thread_solicitado = str(args.get("thread_id") or "").strip()
+                cliente_solicitado = str(args.get("cliente_id") or "").strip()
+                difiere_thread = bool(thread_solicitado) and thread_solicitado != thread_real
+                difiere_cliente = bool(cliente_solicitado) and cliente_solicitado != cliente_real
+                if difiere_thread or difiere_cliente:
                     self.bitacora.registrar(
                         evento="AISLAMIENTO_SESION",
-                        detalle="Se bloqueó intento de consultar otra conversación.",
+                        detalle="Se bloqueó intento de consultar o registrar en otra conversación o cliente.",
                         thread_id=thread_real,
                         estado_guardrails=True,
                     )
                 args["thread_id"] = thread_real
                 args["cliente_id"] = cliente_real
             elif nombre in {"guardar_preferencia_cliente", "consultar_preferencias_cliente"}:
+                cliente_solicitado = str(args.get("cliente_id") or "").strip()
+                if cliente_solicitado and cliente_solicitado != cliente_real:
+                    self.bitacora.registrar(
+                        evento="AISLAMIENTO_SESION",
+                        detalle="Se bloqueó intento de acceder a preferencias de otro cliente.",
+                        thread_id=thread_real,
+                        estado_guardrails=True,
+                    )
                 args["cliente_id"] = cliente_real
 
-            # Rechazar campos no permitidos de precio/total manipulados
-            if nombre == "registrar_pedido_pendiente" and ("total" in args or "precio" in args):
-                respuestas.append(
-                    self._bloquear_tool(call_id, nombre, "No se permite enviar precios manuales.", thread_real)
-                )
-                continue
+            # Rechazar campos no permitidos de precio/total manipulados y validar items antes de escribir
+            if nombre == "registrar_pedido_pendiente":
+                if "total" in args or "precio" in args:
+                    respuestas.append(
+                        self._bloquear_tool(call_id, nombre, "No se permite enviar precios manuales.", thread_real)
+                    )
+                    continue
+                try:
+                    _, total_esperado = calcular_items_contra_bd(self.bd, args.get("items", []))
+                except ValueError as exc:
+                    respuestas.append(
+                        ToolMessage(
+                            tool_call_id=call_id,
+                            name=nombre,
+                            content=json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False),
+                        )
+                    )
+                    continue
 
             try:
                 salida_raw = self.mapa_tools[nombre].invoke(args)
@@ -104,10 +128,11 @@ class GuardedToolNode:
                 )
                 continue
 
-            # Verificación determinista adicional de total en SQLite
+            # Verificación determinista adicional de total en SQLite (limpia si hubo inconsistencia)
             if nombre == "registrar_pedido_pendiente" and isinstance(salida_raw, dict) and salida_raw.get("ok"):
-                _, total_esperado = calcular_items_contra_bd(self.bd, args.get("items", []))
                 if round(float(salida_raw.get("total", -1)), 2) != total_esperado:
+                    if salida_raw.get("pedido_id"):
+                        self.bd.eliminar_pedido(int(salida_raw["pedido_id"]))
                     respuestas.append(
                         self._bloquear_tool(call_id, nombre, "Inconsistencia detectada en cálculo de total.", thread_real)
                     )
@@ -122,6 +147,12 @@ class GuardedToolNode:
             # Filtro de inyección indirecta en salidas de herramientas o RAG
             hallazgo_salida = detectar_inyeccion(salida_str)
             if hallazgo_salida["sospechoso"]:
+                if (
+                    nombre == "registrar_pedido_pendiente"
+                    and isinstance(salida_raw, dict)
+                    and salida_raw.get("pedido_id")
+                ):
+                    self.bd.eliminar_pedido(int(salida_raw["pedido_id"]))
                 respuestas.append(
                     self._bloquear_tool(
                         call_id,

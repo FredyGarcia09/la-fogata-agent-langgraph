@@ -4,6 +4,10 @@ from langchain_core.tools import tool
 
 from src.base_datos import BaseDatosFogata
 
+MAX_LEN_NOMBRE = 80
+MAX_LEN_DIRECCION = 200
+MAX_LEN_NOTAS = 300
+
 
 def validar_cantidad_entera(valor: Any) -> int:
     if isinstance(valor, bool) or not isinstance(valor, int):
@@ -100,6 +104,8 @@ def crear_herramientas_pedidos(bd: BaseDatosFogata) -> list[Any]:
         nombre = (cliente_nombre or "").strip()
         if len(nombre) < 2:
             return {"ok": False, "error": "Indica un nombre válido para el pedido."}
+        if len(nombre) > MAX_LEN_NOMBRE:
+            return {"ok": False, "error": f"El nombre no debe exceder {MAX_LEN_NOMBRE} caracteres."}
 
         modo = (tipo_entrega or "").strip().lower()
         if modo not in {"domicilio", "sucursal"}:
@@ -111,8 +117,14 @@ def crear_herramientas_pedidos(bd: BaseDatosFogata) -> list[Any]:
                 "ok": False,
                 "error": "Para entrega a domicilio necesitamos una dirección completa (mínimo 5 caracteres).",
             }
+        if modo == "domicilio" and len(dir_limpia) > MAX_LEN_DIRECCION:
+            return {"ok": False, "error": f"La dirección no debe exceder {MAX_LEN_DIRECCION} caracteres."}
         if modo == "sucursal":
             dir_limpia = "Recolección en sucursal (Av. Hidalgo #142, Centro)"
+
+        notas_limpias = (notas or "").strip()
+        if len(notas_limpias) > MAX_LEN_NOTAS:
+            return {"ok": False, "error": f"Las notas no deben exceder {MAX_LEN_NOTAS} caracteres."}
 
         try:
             detalle, total = calcular_items_contra_bd(bd, items)
@@ -127,7 +139,7 @@ def crear_herramientas_pedidos(bd: BaseDatosFogata) -> list[Any]:
             direccion=dir_limpia,
             items_detalle=detalle,
             total=total,
-            notas=(notas or "").strip(),
+            notas=notas_limpias,
         )
         return {
             "ok": True,
