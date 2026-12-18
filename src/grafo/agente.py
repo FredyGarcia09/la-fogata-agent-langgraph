@@ -455,19 +455,42 @@ class ServicioAgenteFogata:
             logger.warning("No se pudo leer hilos.json: %s", exc)
             return []
 
-    def obtener_historial_hilo(self, thread_id: str) -> list[dict[str, str]]:
+    def obtener_historial_hilo(self, thread_id: str) -> list[dict[str, Any]]:
         estado = self.grafo.get_state({"configurable": {"thread_id": thread_id}})
         mensajes = estado.values.get("messages", []) if estado and estado.values else []
         guardrails_on = self.gobernanza.obtener_estado()["guardrails_activos"]
-        salida: list[dict[str, str]] = []
+        salida: list[dict[str, Any]] = []
+        herramientas_turno: list[str] = []
         for m in mensajes:
             if isinstance(m, HumanMessage):
+                herramientas_turno = []
                 txt = _extraer_texto_mensaje(m)
                 salida.append({"rol": "usuario", "contenido": enmascarar_pii(txt) if guardrails_on else txt})
+            elif isinstance(m, ToolMessage):
+                nombre_tool = getattr(m, "name", "")
+                if nombre_tool:
+                    herramientas_turno.append(str(nombre_tool))
             elif isinstance(m, AIMessage):
                 texto = _extraer_texto_mensaje(m)
                 if texto.strip():
-                    salida.append({"rol": "asistente", "contenido": enmascarar_pii(texto) if guardrails_on else texto})
+                    salida.append({
+                        "rol": "asistente",
+                        "contenido": enmascarar_pii(texto) if guardrails_on else texto,
+                        "herramientas_usadas": list(dict.fromkeys(herramientas_turno)),
+                    })
+                    herramientas_turno = []
+        if herramientas_turno:
+            pedido_id = estado.values.get("pedido_pendiente_id") if estado and estado.values else None
+            if pedido_id is not None and bool(estado.next):
+                aviso = (
+                    f"Tu pedido #{pedido_id} fue registrado y quedó pendiente de aprobación "
+                    "por el equipo de Pizzería La Fogata."
+                )
+                salida.append({
+                    "rol": "asistente",
+                    "contenido": aviso,
+                    "herramientas_usadas": list(dict.fromkeys(herramientas_turno)),
+                })
         return salida
 
     def obtener_estado_gobernanza(self) -> dict[str, bool]:

@@ -99,7 +99,15 @@ Con `LANGSMITH_API_KEY` configurado (sube el dataset `evaluacion/casos_prueba.cs
 python evaluacion/evaluar.py --modo sin
 python evaluacion/evaluar.py --modo con
 ```
+Si actualizaste `evaluacion/casos_prueba.csv`, agrega `--recrear-dataset` para regenerar el dataset en LangSmith.
+
 Para correr la evaluación determinista solo en local (sin LangSmith):
 ```bash
 python evaluacion/evaluar.py --modo ambos --local-only
 ```
+Para comprobar la degradación real del servidor MCP de clima usando una URL inválida temporal (sin gastar cuota del modelo):
+```bash
+python evaluacion/evaluar.py --probar-degradacion-mcp
+```
+
+> **Evidencia de herramientas**: En el chat web cada turno del asistente muestra un distintivo con la acción y el nombre real de la herramienta invocada (también al recargar la conversación), y si `LANGSMITH_TRACING=true` puedes inspeccionar la traza completa de cada llamada en LangSmith.

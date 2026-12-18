@@ -24,6 +24,17 @@ NOMBRES_ACCIONES = {
 }
 
 
+def _mapear_herramientas_detalle(herramientas: list[str]) -> list[dict[str, str]]:
+    unicas = list(dict.fromkeys(str(h) for h in herramientas if str(h).strip()))
+    return [
+        {
+            "herramienta": h,
+            "etiqueta": NOMBRES_ACCIONES.get(h, "Consulta realizada"),
+        }
+        for h in unicas
+    ]
+
+
 class SolicitudChat(BaseModel):
     mensaje: str = Field(..., min_length=0, max_length=2000)
     thread_id: str = Field(default="web-default", min_length=1, max_length=80)
@@ -85,8 +96,9 @@ def crear_app(
             thread_id=body.thread_id,
             cliente_id=body.cliente_id,
         )
-        acciones = [NOMBRES_ACCIONES.get(t, "Consulta realizada") for t in res.get("herramientas_usadas", [])]
-        res["acciones_amigables"] = list(dict.fromkeys(acciones))
+        detalle = _mapear_herramientas_detalle(res.get("herramientas_usadas", []))
+        res["herramientas_detalle"] = detalle
+        res["acciones_amigables"] = [d["etiqueta"] for d in detalle]
         return res
 
     @app.get("/api/hilos")
@@ -97,7 +109,13 @@ def crear_app(
     @app.get("/api/hilos/{thread_id}/mensajes")
     def mensajes_hilo(thread_id: str) -> dict[str, Any]:
         srv = obtener_servicio()
-        return {"thread_id": thread_id, "mensajes": srv.obtener_historial_hilo(thread_id)}
+        mensajes = srv.obtener_historial_hilo(thread_id)
+        for m in mensajes:
+            if m.get("rol") == "asistente":
+                detalle = _mapear_herramientas_detalle(m.get("herramientas_usadas", []))
+                m["herramientas_detalle"] = detalle
+                m["acciones_amigables"] = [d["etiqueta"] for d in detalle]
+        return {"thread_id": thread_id, "mensajes": mensajes}
 
     @app.get("/api/pedidos")
     def listar_pedidos(estado: str | None = None) -> dict[str, Any]:
