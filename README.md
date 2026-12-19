@@ -40,7 +40,7 @@ cd la-fogata-agent-langgraph
 py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
-Copy-Item .env.example .env
+Copy-Item .env_example .env
 ```
 > Si PowerShell bloquea `Activate.ps1` por política de ejecución, puedes ejecutar `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` antes de activarlo, o invocar directamente `.\.venv\Scripts\python.exe`, `.\.venv\Scripts\pytest.exe` y `.\.venv\Scripts\uvicorn.exe`.
 
@@ -51,12 +51,12 @@ cd la-fogata-agent-langgraph
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
+cp .env_example .env
 ```
 
 Edita `.env` y pega al menos tu `GOOGLE_API_KEY`. Todas las demás variables son opcionales o ya tienen valores por defecto funcionales.
 
-## 4. Variables de entorno (`.env.example`)
+## 4. Variables de entorno (`.env_example`)
 
 | Variable | Obligatoria | Valor por defecto | Descripción |
 | --- | --- | --- | --- |

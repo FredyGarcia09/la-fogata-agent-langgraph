@@ -435,9 +435,9 @@ def test_probar_degradacion_mcp_real(settings_prueba):
 
 
 def test_env_example_completo_y_sin_secretos():
-    ruta_ejemplo = Path(".env.example")
+    ruta_ejemplo = Path(".env_example")
     assert ruta_ejemplo.exists()
-    assert not Path(".env_example").exists()
+    assert not Path(".env.example").exists()
 
     pares = {}
     for linea in ruta_ejemplo.read_text(encoding="utf-8").splitlines():
@@ -469,7 +469,7 @@ def test_env_example_completo_y_sin_secretos():
     ]
     assert list(pares.keys()) == esperadas
     for secreta in ("GOOGLE_API_KEY", "SLACK_WEBHOOK_URL", "SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID", "LANGSMITH_API_KEY"):
-        assert pares[secreta] == "", f"La variable secreta {secreta} no debe tener valor en .env.example"
+        assert pares[secreta] == "", f"La variable secreta {secreta} no debe tener valor en .env_example"
 
 
 def test_cargar_settings_y_configurar_langsmith_endpoint(tmp_path, monkeypatch):
