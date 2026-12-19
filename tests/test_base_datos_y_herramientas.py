@@ -133,3 +133,59 @@ def test_registrar_pedido_pendiente_validaciones_y_aislamiento(bd_prueba):
     res_ana = mis_pedidos.invoke({"thread_id": "hilo-ana", "cliente_id": "cli-ana"})
     assert len(res_ana["pedidos"]) == 1
     assert res_ana["pedidos"][0]["cliente_nombre"] == "Ana López"
+
+
+def test_aislamiento_por_thread_id_con_mismo_cliente_por_defecto(bd_prueba):
+    bd_prueba.crear_pedido_pendiente(
+        thread_id="conv-1",
+        cliente_id="cliente-frecuente",
+        cliente_nombre="Cliente Uno",
+        tipo_entrega="sucursal",
+        direccion="Sucursal",
+        items_detalle=[{"codigo": "PIZ-MAR-M", "cantidad": 1, "precio_unitario": 165.0, "subtotal": 165.0}],
+        total=165.0,
+    )
+    bd_prueba.crear_pedido_pendiente(
+        thread_id="conv-2",
+        cliente_id="cliente-frecuente",
+        cliente_nombre="Cliente Dos",
+        tipo_entrega="sucursal",
+        direccion="Sucursal",
+        items_detalle=[{"codigo": "PIZ-PEP-G", "cantidad": 1, "precio_unitario": 250.0, "subtotal": 250.0}],
+        total=250.0,
+    )
+
+    ped_1 = bd_prueba.listar_pedidos_sesion("conv-1", "cliente-frecuente")
+    ped_2 = bd_prueba.listar_pedidos_sesion("conv-2", "cliente-frecuente")
+    assert [p["cliente_nombre"] for p in ped_1] == ["Cliente Uno"]
+    assert [p["cliente_nombre"] for p in ped_2] == ["Cliente Dos"]
+
+
+def test_limites_maximos_en_registrar_pedido_pendiente(bd_prueba):
+    tools = {t.name: t for t in crear_herramientas_pedidos(bd_prueba)}
+    registrar = tools["registrar_pedido_pendiente"]
+
+    err_nombre = registrar.invoke({
+        "cliente_nombre": "A" * 81,
+        "tipo_entrega": "sucursal",
+        "direccion": "",
+        "items": [{"codigo": "PIZ-MAR-M", "cantidad": 1}],
+    })
+    assert err_nombre["ok"] is False
+
+    err_dir = registrar.invoke({
+        "cliente_nombre": "Ana López",
+        "tipo_entrega": "domicilio",
+        "direccion": "Calle " + ("X" * 196),
+        "items": [{"codigo": "PIZ-MAR-M", "cantidad": 1}],
+    })
+    assert err_dir["ok"] is False
+
+    err_notas = registrar.invoke({
+        "cliente_nombre": "Ana López",
+        "tipo_entrega": "sucursal",
+        "direccion": "",
+        "items": [{"codigo": "PIZ-MAR-M", "cantidad": 1}],
+        "notas": "N" * 301,
+    })
+    assert err_notas["ok"] is False

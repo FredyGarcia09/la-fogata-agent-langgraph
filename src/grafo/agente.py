@@ -4,8 +4,10 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 from typing import Any
 
+import httpx
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -14,7 +16,7 @@ from langgraph.prebuilt import ToolNode
 from langgraph.store.sqlite import SqliteStore
 from langgraph.types import Command, interrupt
 from langsmith import traceable
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from src.base_datos import BaseDatosFogata
 from src.config import Settings
@@ -37,10 +39,13 @@ logger = logging.getLogger(__name__)
 
 
 def _configurar_langsmith(settings: Settings) -> None:
-    if settings.langsmith_tracing and settings.langsmith_api_key:
-        os.environ["LANGSMITH_TRACING"] = "true"
+    if settings.langsmith_api_key:
         os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key
-        os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
+        if settings.langsmith_endpoint:
+            os.environ["LANGSMITH_ENDPOINT"] = settings.langsmith_endpoint
+        if settings.langsmith_tracing:
+            os.environ["LANGSMITH_TRACING"] = "true"
+            os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
 
 
 def _extraer_texto_mensaje(mensaje: Any) -> str:
@@ -56,6 +61,79 @@ def _extraer_texto_mensaje(mensaje: Any) -> str:
                 partes.append(str(bloque))
         return "\n".join(partes)
     return str(contenido)
+
+
+def _extraer_status_http(exc: BaseException) -> int | None:
+    for attr in ("status_code", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int):
+            return val
+    resp = getattr(exc, "response", None)
+    if resp is not None and isinstance(getattr(resp, "status_code", None), int):
+        return int(resp.status_code)
+    return None
+
+
+def _es_error_transitorio_llm(exc: BaseException) -> bool:
+    status = _extraer_status_http(exc)
+    if status in {400, 401, 403, 404}:
+        return False
+    if isinstance(exc, (RuntimeError, ValueError, TypeError)):
+        return False
+    if status in {408, 429, 500, 502, 503, 504}:
+        return True
+    if isinstance(
+        exc,
+        (
+            TimeoutError,
+            ConnectionError,
+            httpx.TimeoutException,
+            httpx.ConnectError,
+            httpx.NetworkError,
+            httpx.RemoteProtocolError,
+        ),
+    ):
+        return True
+    nombre = type(exc).__name__.lower()
+    return any(tok in nombre for tok in ("timeout", "ratelimit", "connection", "servererror", "unavailable"))
+
+
+def _clasificar_error_grafo(exc: BaseException) -> tuple[str, str]:
+    status = _extraer_status_http(exc)
+    nombre = type(exc).__name__.lower()
+    detalle = str(exc).lower()
+
+    if status in {401, 403} or any(
+        tok in detalle or tok in nombre
+        for tok in ("google_api_key", "api_key", "api key", "authentication", "permission")
+    ):
+        return (
+            "configuracion_credenciales",
+            "El asistente no está disponible por un problema de configuración de credenciales. Intenta más tarde.",
+        )
+    if status == 404 or any(tok in detalle or tok in nombre for tok in ("not_found", "modelnotfound")):
+        return (
+            "modelo_no_disponible",
+            "El modelo de atención configurado no está disponible temporalmente. Intenta más tarde.",
+        )
+    if status == 429 or any(tok in detalle or tok in nombre for tok in ("quota", "rate", "resource_exhausted")):
+        return (
+            "cuota_excedida",
+            "Se alcanzó temporalmente la capacidad de atención. Por favor, intenta en unos momentos.",
+        )
+    if status in {408, 500, 502, 503, 504} or _es_error_transitorio_llm(exc):
+        return (
+            "servicio_temporalmente_no_disponible",
+            "El servicio de atención tardó demasiado o no respondió. Por favor, intenta de nuevo.",
+        )
+    return (
+        "error_interno",
+        "No se pudo completar tu solicitud en este momento. Por favor, intenta de nuevo.",
+    )
+
+
+def _sanitizar_secretos_log(texto: str) -> str:
+    return re.sub(r"AIza[0-9A-Za-z_-]{10,}", "[SECRETO_OCULTO]", texto or "")
 
 
 def _parsear_payload_tool(contenido: Any) -> dict[str, Any]:
@@ -204,6 +282,7 @@ class ServicioAgenteFogata:
             "max_pasos": state.get("max_pasos") or self.settings.max_pasos_grafo,
             "pedido_pendiente_id": pedido_id,
             "estado_aprobacion": estado_apr,
+            "requiere_aprobacion": False,
             "detenido_por_limite": False,
             "bloqueado_por_guardrail": False,
         }
@@ -211,7 +290,7 @@ class ServicioAgenteFogata:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=0.3, min=0.3, max=2.0),
-        retry=retry_if_exception_type((TimeoutError, ConnectionError, OSError)),
+        retry=retry_if_exception(_es_error_transitorio_llm),
         reraise=True,
     )
     def _invocar_llm(self, mensajes: list[Any]) -> Any:
@@ -245,18 +324,21 @@ class ServicioAgenteFogata:
 
         pedido_id = state.get("pedido_pendiente_id")
         estado_apr = state.get("estado_aprobacion", "")
+        requiere_aprobacion = bool(state.get("requiere_aprobacion", False))
         for msg in mensajes_tool:
             if isinstance(msg, ToolMessage) and getattr(msg, "name", "") == "registrar_pedido_pendiente":
                 payload = _parsear_payload_tool(msg.content)
                 if payload.get("ok") and payload.get("pedido_id"):
                     pedido_id = int(payload["pedido_id"])
                     estado_apr = "PENDIENTE"
+                    requiere_aprobacion = True
 
         return {
             "messages": mensajes_tool,
             "herramientas_usadas": usadas,
             "pedido_pendiente_id": pedido_id,
             "estado_aprobacion": estado_apr,
+            "requiere_aprobacion": requiere_aprobacion,
         }
 
     def _nodo_aprobacion_humana(self, state: EstadoAgente) -> dict[str, Any]:
@@ -297,6 +379,7 @@ class ServicioAgenteFogata:
             "messages": [AIMessage(content=texto)],
             "pedido_pendiente_id": None,
             "estado_aprobacion": nuevo_estado,
+            "requiere_aprobacion": False,
         }
 
     def _nodo_limite_pasos(self, state: EstadoAgente) -> dict[str, Any]:
@@ -319,12 +402,20 @@ class ServicioAgenteFogata:
             if int(state.get("pasos", 0)) >= int(state.get("max_pasos", self.settings.max_pasos_grafo)):
                 return "limite_pasos"
             return "herramientas"
-        if state.get("pedido_pendiente_id") and state.get("estado_aprobacion") == "PENDIENTE":
+        if (
+            state.get("requiere_aprobacion")
+            and state.get("pedido_pendiente_id")
+            and state.get("estado_aprobacion") == "PENDIENTE"
+        ):
             return "aprobacion_humana"
         return "fin"
 
     def _ruta_desde_herramientas(self, state: EstadoAgente) -> str:
-        if state.get("pedido_pendiente_id") and state.get("estado_aprobacion") == "PENDIENTE":
+        if (
+            state.get("requiere_aprobacion")
+            and state.get("pedido_pendiente_id")
+            and state.get("estado_aprobacion") == "PENDIENTE"
+        ):
             return "aprobacion_humana"
         if int(state.get("pasos", 0)) >= int(state.get("max_pasos", self.settings.max_pasos_grafo)):
             return "limite_pasos"
@@ -367,19 +458,42 @@ class ServicioAgenteFogata:
             logger.warning("No se pudo leer hilos.json: %s", exc)
             return []
 
-    def obtener_historial_hilo(self, thread_id: str) -> list[dict[str, str]]:
+    def obtener_historial_hilo(self, thread_id: str) -> list[dict[str, Any]]:
         estado = self.grafo.get_state({"configurable": {"thread_id": thread_id}})
         mensajes = estado.values.get("messages", []) if estado and estado.values else []
         guardrails_on = self.gobernanza.obtener_estado()["guardrails_activos"]
-        salida: list[dict[str, str]] = []
+        salida: list[dict[str, Any]] = []
+        herramientas_turno: list[str] = []
         for m in mensajes:
             if isinstance(m, HumanMessage):
+                herramientas_turno = []
                 txt = _extraer_texto_mensaje(m)
                 salida.append({"rol": "usuario", "contenido": enmascarar_pii(txt) if guardrails_on else txt})
+            elif isinstance(m, ToolMessage):
+                nombre_tool = getattr(m, "name", "")
+                if nombre_tool:
+                    herramientas_turno.append(str(nombre_tool))
             elif isinstance(m, AIMessage):
                 texto = _extraer_texto_mensaje(m)
                 if texto.strip():
-                    salida.append({"rol": "asistente", "contenido": enmascarar_pii(texto) if guardrails_on else texto})
+                    salida.append({
+                        "rol": "asistente",
+                        "contenido": enmascarar_pii(texto) if guardrails_on else texto,
+                        "herramientas_usadas": list(dict.fromkeys(herramientas_turno)),
+                    })
+                    herramientas_turno = []
+        if herramientas_turno:
+            pedido_id = estado.values.get("pedido_pendiente_id") if estado and estado.values else None
+            if pedido_id is not None and bool(estado.next):
+                aviso = (
+                    f"Tu pedido #{pedido_id} fue registrado y quedó pendiente de aprobación "
+                    "por el equipo de Pizzería La Fogata."
+                )
+                salida.append({
+                    "rol": "asistente",
+                    "contenido": aviso,
+                    "herramientas_usadas": list(dict.fromkeys(herramientas_turno)),
+                })
         return salida
 
     def obtener_estado_gobernanza(self) -> dict[str, bool]:
@@ -513,10 +627,17 @@ class ServicioAgenteFogata:
         try:
             resultado = self.grafo.invoke(estado_inicial, config=config)
         except Exception as exc:
-            logger.warning("Error ejecutando grafo en hilo %s: %s", thread_id, exc)
+            tipo_error, respuesta_segura = _clasificar_error_grafo(exc)
+            logger.exception(
+                "Error ejecutando grafo en hilo %s (%s): %s",
+                thread_id,
+                tipo_error,
+                _sanitizar_secretos_log(str(exc)),
+            )
             return {
                 "ok": False,
-                "respuesta": "No se pudo completar tu solicitud en este momento. Por favor, intenta de nuevo.",
+                "tipo_error": tipo_error,
+                "respuesta": respuesta_segura,
                 "thread_id": thread_id,
                 "herramientas_usadas": [],
                 "esperando_aprobacion": False,
@@ -581,6 +702,35 @@ class ServicioAgenteFogata:
 
         nuevo_estado = "CONFIRMADO" if aprobado else "RECHAZADO"
         actualizado = self.bd.actualizar_estado_pedido(pedido_id, nuevo_estado, motivo)
-        if aprobado and actualizado:
-            self.notificador_slack.notificar_pedido_confirmado(actualizado)
+        guardrails_on = self.gobernanza.obtener_estado()["guardrails_activos"]
+        if aprobado:
+            if actualizado:
+                self.notificador_slack.notificar_pedido_confirmado(actualizado)
+            self.bitacora.registrar(
+                evento="PEDIDO_APROBADO",
+                detalle=f"Pedido #{pedido_id} confirmado. {motivo}".strip(),
+                thread_id=thread_id,
+                estado_guardrails=guardrails_on,
+            )
+            texto = f"Tu pedido #{pedido_id} fue aprobado y confirmado. Ya pasó a preparación."
+        else:
+            self.bitacora.registrar(
+                evento="PEDIDO_RECHAZADO",
+                detalle=f"Pedido #{pedido_id} rechazado. {motivo}".strip(),
+                thread_id=thread_id,
+                estado_guardrails=guardrails_on,
+            )
+            detalle_motivo = f" Motivo: {motivo}." if motivo else ""
+            texto = f"Tu pedido #{pedido_id} no fue aprobado.{detalle_motivo}"
+
+        if snapshot and snapshot.values is not None:
+            self.grafo.update_state(
+                config,
+                {
+                    "messages": [AIMessage(content=texto)],
+                    "pedido_pendiente_id": None,
+                    "estado_aprobacion": nuevo_estado,
+                    "requiere_aprobacion": False,
+                },
+            )
         return {"ok": True, "pedido_id": pedido_id, "estado": nuevo_estado}

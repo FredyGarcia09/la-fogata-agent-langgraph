@@ -179,7 +179,7 @@ class BaseDatosFogata:
         with self._conexion() as conn:
             if cliente_id:
                 rows = conn.execute(
-                    "SELECT * FROM pedidos WHERE thread_id = ? OR cliente_id = ? ORDER BY id DESC",
+                    "SELECT * FROM pedidos WHERE thread_id = ? AND cliente_id = ? ORDER BY id DESC",
                     (thread_id, cliente_id),
                 ).fetchall()
             else:
@@ -188,6 +188,11 @@ class BaseDatosFogata:
                     (thread_id,),
                 ).fetchall()
             return [self._row_a_pedido(r) for r in rows]
+
+    def eliminar_pedido(self, pedido_id: int) -> bool:
+        with self._conexion() as conn:
+            cur = conn.execute("DELETE FROM pedidos WHERE id = ?", (pedido_id,))
+            return int(cur.rowcount) > 0
 
     def actualizar_estado_pedido(
         self, pedido_id: int, nuevo_estado: str, motivo: str = ""

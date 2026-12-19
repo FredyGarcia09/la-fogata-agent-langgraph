@@ -14,6 +14,7 @@ class EstadoAgente(TypedDict):
     preferencias_cliente: list[str]
     pedido_pendiente_id: int | None
     estado_aprobacion: str
+    requiere_aprobacion: bool
     herramientas_usadas: Annotated[list[str], add]
     detenido_por_limite: bool
     bloqueado_por_guardrail: bool

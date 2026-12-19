@@ -41,8 +41,11 @@ class NotificadorSlack:
                     timeout=8.0,
                 )
                 data = resp.json() if hasattr(resp, "json") else {}
-                ok = 200 <= resp.status_code < 300 and bool(data.get("ok", True))
-                return {"ok": ok, "modo": "bot_api", "status": resp.status_code}
+                ok = 200 <= resp.status_code < 300 and isinstance(data, dict) and bool(data.get("ok", False))
+                resultado: dict[str, Any] = {"ok": ok, "modo": "bot_api", "status": resp.status_code}
+                if not ok and isinstance(data, dict) and data.get("error"):
+                    resultado["error"] = str(data["error"])
+                return resultado
             except Exception as exc:
                 return {"ok": False, "modo": "bot_api", "error": str(exc)}
 

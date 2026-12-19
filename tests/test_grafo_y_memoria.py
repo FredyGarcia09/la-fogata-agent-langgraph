@@ -1,4 +1,5 @@
 from langchain_core.messages import AIMessage
+import httpx
 
 from src.grafo.agente import ServicioAgenteFogata
 from src.herramientas.slack import NotificadorSlack
@@ -172,5 +173,111 @@ def test_aprobacion_humana_interrupt_y_confirmacion_y_rechazo(settings_prueba):
         assert res_rec["estado"] == "RECHAZADO"
         assert servicio.bd.obtener_pedido(pid2)["estado"] == "RECHAZADO"
         assert confirmaciones == [pedido_id]
+    finally:
+        servicio.cerrar()
+
+
+def test_retry_invocar_llm_transitorios_vs_permanentes(settings_prueba):
+    class ErrorStatus(Exception):
+        def __init__(self, status_code: int, message: str):
+            super().__init__(message)
+            self.status_code = status_code
+
+    # 1. ReadTimeout de httpx se reintenta hasta tener éxito en el 3er intento
+    llm_timeout = LLMMockSecuencial([
+        lambda _: (_ for _ in ()).throw(httpx.ReadTimeout("timeout 1")),
+        lambda _: (_ for _ in ()).throw(httpx.ReadTimeout("timeout 2")),
+        AIMessage(content="Recuperado tras timeout."),
+    ])
+    s1 = ServicioAgenteFogata(settings_prueba, llm=llm_timeout)
+    try:
+        r1 = s1.procesar_mensaje("Hola", thread_id="hilo-rt-1", cliente_id="cli-rt")
+        assert r1["ok"] is True
+        assert "Recuperado" in r1["respuesta"]
+        assert len(llm_timeout.invocaciones) == 3
+    finally:
+        s1.cerrar()
+
+    # 2. Error 503 transitorio se reintenta
+    llm_503 = LLMMockSecuencial([
+        lambda _: (_ for _ in ()).throw(ErrorStatus(503, "Service unavailable")),
+        AIMessage(content="Listo después de 503."),
+    ])
+    s2 = ServicioAgenteFogata(settings_prueba, llm=llm_503)
+    try:
+        r2 = s2.procesar_mensaje("Hola", thread_id="hilo-rt-2", cliente_id="cli-rt")
+        assert r2["ok"] is True
+        assert len(llm_503.invocaciones) == 2
+    finally:
+        s2.cerrar()
+
+    # 3. Error 401 permanente NO se reintenta y devuelve tipo_error seguro
+    llm_401 = LLMMockSecuencial([
+        lambda _: (_ for _ in ()).throw(ErrorStatus(401, "API key invalid: AIzaSecret123")),
+        AIMessage(content="No debe llegar aquí"),
+    ])
+    s3 = ServicioAgenteFogata(settings_prueba, llm=llm_401)
+    try:
+        r3 = s3.procesar_mensaje("Hola", thread_id="hilo-rt-3", cliente_id="cli-rt")
+        assert r3["ok"] is False
+        assert len(llm_401.invocaciones) == 1
+        assert r3.get("tipo_error") == "configuracion_credenciales"
+        assert "AIzaSecret123" not in r3["respuesta"]
+        assert "401" not in r3["respuesta"]
+    finally:
+        s3.cerrar()
+
+
+def test_nueva_pregunta_mientras_pedido_pendiente_en_interrupt(settings_prueba):
+    slack = NotificadorSlack(settings_prueba)
+    confirmaciones = []
+    orig_notif = slack.notificar_pedido_confirmado
+
+    def spy_notif(pedido):
+        confirmaciones.append(pedido["id"])
+        return orig_notif(pedido)
+
+    slack.notificar_pedido_confirmado = spy_notif  # type: ignore[method-assign]
+
+    llm = LLMMockSecuencial([
+        AIMessage(
+            content="",
+            tool_calls=[{
+                "id": "tc-pend-1",
+                "name": "registrar_pedido_pendiente",
+                "args": {
+                    "cliente_nombre": "Sofía",
+                    "tipo_entrega": "sucursal",
+                    "direccion": "",
+                    "items": [{"codigo": "PIZ-MAR-M", "cantidad": 1}],
+                },
+            }],
+        ),
+        AIMessage(content="Abrimos de martes a domingo de 13:00 a 22:30."),
+    ])
+    servicio = ServicioAgenteFogata(settings_prueba, llm=llm, notificador_slack=slack)
+    try:
+        r1 = servicio.procesar_mensaje("Quiero una margarita mediana en sucursal", thread_id="hilo-pend", cliente_id="cli-sof")
+        assert r1["esperando_aprobacion"] is True
+        pid = r1["pedido_pendiente_id"]
+        assert pid is not None
+
+        # Turno 2: nueva pregunta mientras el pedido sigue PENDIENTE
+        r2 = servicio.procesar_mensaje("¿A qué hora cierran?", thread_id="hilo-pend", cliente_id="cli-sof")
+        assert r2["ok"] is True
+        assert "13:00" in r2["respuesta"]
+        assert "quedó pendiente de aprobación" not in r2["respuesta"]
+        assert r2["esperando_aprobacion"] is False
+        assert servicio.bd.obtener_pedido(pid)["estado"] == "PENDIENTE"
+
+        # Aprobar posteriormente sigue funcionando y deja registro completo
+        r_apr = servicio.reanudar_aprobacion(pid, aprobado=True, motivo="OK cocina")
+        assert r_apr["ok"] is True
+        assert r_apr["estado"] == "CONFIRMADO"
+        assert servicio.bd.obtener_pedido(pid)["estado"] == "CONFIRMADO"
+        assert confirmaciones == [pid]
+        assert any(e["evento"] == "PEDIDO_APROBADO" for e in servicio.listar_auditoria())
+        hist = servicio.obtener_historial_hilo("hilo-pend")
+        assert any(f"pedido #{pid}" in m["contenido"].lower() and "aprobado" in m["contenido"].lower() for m in hist)
     finally:
         servicio.cerrar()

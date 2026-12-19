@@ -16,7 +16,7 @@ def _a_bool(valor: str | None, defecto: bool = False) -> bool:
 @dataclass
 class Settings:
     google_api_key: str = ""
-    gemini_model: str = "gemini-4-hydrogen"
+    gemini_model: str = "gemini-3.1-flash-lite"
     gemini_embedding_model: str = "gemini-embedding-001"
     mcp_weather_url: str = "https://open-meteo.caseyjhand.com/mcp"
     mcp_weather_backup_url: str = "https://mcp.mcpbundles.com/bundle/open-meteo"
@@ -24,6 +24,7 @@ class Settings:
     slack_webhook_url: str = ""
     slack_bot_token: str = ""
     slack_channel_id: str = ""
+    langsmith_endpoint: str = "https://api.smith.langchain.com"
     langsmith_tracing: bool = False
     langsmith_api_key: str = ""
     langsmith_project: str = "la-fogata-unidad4"
@@ -71,7 +72,7 @@ def cargar_settings(env_path: Path | None = None) -> Settings:
 
     return Settings(
         google_api_key=os.getenv("GOOGLE_API_KEY", "").strip(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen",
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.1-flash-lite").strip() or "gemini-3.1-flash-lite",
         gemini_embedding_model=(
             os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip()
             or "gemini-embedding-001"
@@ -87,6 +88,10 @@ def cargar_settings(env_path: Path | None = None) -> Settings:
         slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", "").strip(),
         slack_bot_token=os.getenv("SLACK_BOT_TOKEN", "").strip(),
         slack_channel_id=os.getenv("SLACK_CHANNEL_ID", "").strip(),
+        langsmith_endpoint=(
+            os.getenv("LANGSMITH_ENDPOINT", "https://api.smith.langchain.com").strip()
+            or "https://api.smith.langchain.com"
+        ),
         langsmith_tracing=_a_bool(os.getenv("LANGSMITH_TRACING"), False),
         langsmith_api_key=os.getenv("LANGSMITH_API_KEY", "").strip(),
         langsmith_project=os.getenv("LANGSMITH_PROJECT", "la-fogata-unidad4").strip()

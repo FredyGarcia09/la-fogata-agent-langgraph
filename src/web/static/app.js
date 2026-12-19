@@ -14,6 +14,7 @@
 
   let hiloActual = `conv-${Date.now()}`;
   let pedidoSeleccionadoId = null;
+  let pedidoSeleccionadoThreadId = null;
   let tablaPedidos = null;
   let tablaAuditoria = null;
   let servicioPausado = false;
@@ -62,7 +63,17 @@
     div.className = `${rol === "usuario" ? "mensaje-usuario" : "mensaje-asistente"} mb-3`;
     const badges = acciones.length
       ? `<div class="mt-1 d-flex flex-wrap gap-1">${acciones
-          .map((a) => `<span class="badge text-bg-light border text-secondary">${escapeHtml(a)}</span>`)
+          .map((a) => {
+            if (a && typeof a === "object") {
+              const etiqueta = escapeHtml(a.etiqueta || a.herramienta || "");
+              const herramienta = escapeHtml(a.herramienta || "");
+              const tooltip = herramienta ? ` title="Herramienta: ${herramienta}"` : "";
+              const attr = herramienta ? ` data-herramienta="${herramienta}"` : "";
+              const codigo = herramienta ? `<code class="ms-1 text-muted small">${herramienta}</code>` : "";
+              return `<span class="badge text-bg-light border text-secondary"${tooltip}${attr}>${etiqueta}${codigo}</span>`;
+            }
+            return `<span class="badge text-bg-light border text-secondary">${escapeHtml(a)}</span>`;
+          })
           .join("")}</div>`
       : "";
     div.innerHTML = `<div class="burbuja">${escapeHtml(texto)}</div>${badges}`;
@@ -103,7 +114,9 @@
     if (!msgs.length) {
       agregarBurbuja("asistente", "¡Hola! ¿Qué te gustaría ordenar hoy en Pizzería La Fogata?");
     } else {
-      msgs.forEach((m) => agregarBurbuja(m.rol, m.contenido));
+      msgs.forEach((m) =>
+        agregarBurbuja(m.rol, m.contenido, m.herramientas_detalle || m.acciones_amigables || [])
+      );
     }
     cargarHilos();
   }
@@ -133,8 +146,16 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mensaje, thread_id: hiloActual, cliente_id: clienteId }),
       });
+      if (!res.ok) {
+        mostrarToast("No se pudo procesar el mensaje en el servidor.", "danger");
+        return;
+      }
       const data = await res.json();
-      agregarBurbuja("asistente", data.respuesta || "No se recibió respuesta.", data.acciones_amigables || []);
+      agregarBurbuja(
+        "asistente",
+        data.respuesta || "No se recibió respuesta.",
+        data.herramientas_detalle || data.acciones_amigables || []
+      );
       if (data.esperando_aprobacion) {
         alertaAprobacion.classList.remove("d-none");
         mostrarToast("Pedido registrado y enviado a revisión en sucursal.", "warning");
@@ -193,7 +214,12 @@
         layout: {
           topStart: {
             buttons: [
-              { extend: "csvHtml5", text: "Exportar CSV", className: "btn btn-sm btn-outline-secondary" },
+              {
+                extend: "csvHtml5",
+                text: "Exportar CSV",
+                className: "btn btn-sm btn-outline-secondary",
+                exportOptions: { columns: ":not(:last-child)" },
+              },
             ],
           },
         },
@@ -217,6 +243,7 @@
     if (!res.ok) return;
     const { pedido } = await res.json();
     pedidoSeleccionadoId = pedido.id;
+    pedidoSeleccionadoThreadId = pedido.thread_id || null;
 
     document.getElementById("modal-pedido-titulo").textContent = `Pedido #${pedido.id} — ${pedido.cliente_nombre}`;
     const listaItems = (pedido.items || [])
@@ -247,11 +274,13 @@
     });
     if (res.ok) {
       modalPedido.hide();
-      alertaAprobacion.classList.add("d-none");
       mostrarToast(accion === "aprobar" ? "Pedido confirmado correctamente." : "Pedido rechazado.", accion === "aprobar" ? "success" : "secondary");
       await cargarPedidos();
       await cargarAuditoria();
-      await seleccionarHilo(hiloActual);
+      if (pedidoSeleccionadoThreadId && pedidoSeleccionadoThreadId === hiloActual) {
+        alertaAprobacion.classList.add("d-none");
+        await seleccionarHilo(hiloActual);
+      }
     } else {
       mostrarToast("No se pudo actualizar el pedido.", "danger");
     }
@@ -305,7 +334,11 @@
         layout: {
           topStart: {
             buttons: [
-              { extend: "csvHtml5", text: "Exportar CSV", className: "btn btn-sm btn-outline-secondary" },
+              {
+                extend: "csvHtml5",
+                text: "Exportar CSV",
+                className: "btn btn-sm btn-outline-secondary",
+              },
             ],
           },
         },

@@ -64,11 +64,25 @@ class BitacoraAuditoria:
 
     def __init__(self, ruta_csv: Path | str) -> None:
         self.ruta = Path(ruta_csv)
+        self._asegurar_archivo()
+
+    def _asegurar_archivo(self) -> None:
         self.ruta.parent.mkdir(parents=True, exist_ok=True)
-        if not self.ruta.exists():
+        encabezado_esperado = ",".join(COLUMNAS_AUDITORIA)
+        if not self.ruta.exists() or self.ruta.stat().st_size == 0:
             with self.ruta.open("w", encoding="utf-8", newline="") as fh:
                 writer = csv.DictWriter(fh, fieldnames=COLUMNAS_AUDITORIA)
                 writer.writeheader()
+            return
+        with self.ruta.open("r", encoding="utf-8", newline="") as fh:
+            primera_linea = fh.readline().strip()
+        if primera_linea != encabezado_esperado:
+            contenido_previo = self.ruta.read_text(encoding="utf-8")
+            with self.ruta.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=COLUMNAS_AUDITORIA)
+                writer.writeheader()
+                if contenido_previo.strip():
+                    fh.write(contenido_previo)
 
     def registrar(
         self,
@@ -78,6 +92,7 @@ class BitacoraAuditoria:
         thread_id: str = "-",
         estado_guardrails: bool = True,
     ) -> dict[str, Any]:
+        self._asegurar_archivo()
         fila = {
             "fecha": _ahora_iso(),
             "evento": evento.strip().upper(),
