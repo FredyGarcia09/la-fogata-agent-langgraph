@@ -338,7 +338,6 @@
                 extend: "csvHtml5",
                 text: "Exportar CSV",
                 className: "btn btn-sm btn-outline-secondary",
-                exportOptions: { columns: ":not(:last-child)" },
               },
             ],
           },

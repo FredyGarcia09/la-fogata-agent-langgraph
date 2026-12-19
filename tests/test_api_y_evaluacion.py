@@ -248,7 +248,7 @@ def test_visibilidad_herramientas_en_chat_y_historial_y_fixes_js(settings_prueba
         js = client.get("/static/app.js").text
         assert "if (!res.ok)" in js
         assert "exportOptions" in js
-        assert ':not(:last-child)' in js
+        assert js.count(':not(:last-child)') == 1
         assert "data-herramienta" in js
         assert "pedidoSeleccionadoThreadId" in js
         assert "pedidoSeleccionadoThreadId === hiloActual" in js
@@ -432,3 +432,74 @@ def test_probar_degradacion_mcp_real(settings_prueba):
     assert res["ok"] is True
     assert res["resultado"]["degradado"] is True
     assert res["resultado"]["minutos_estimados"] == 30
+
+
+def test_env_example_completo_y_sin_secretos():
+    ruta_ejemplo = Path(".env.example")
+    assert ruta_ejemplo.exists()
+    assert not Path(".env_example").exists()
+
+    pares = {}
+    for linea in ruta_ejemplo.read_text(encoding="utf-8").splitlines():
+        s = linea.strip()
+        if not s or s.startswith("#"):
+            continue
+        assert "=" in s
+        k, v = s.split("=", 1)
+        pares[k.strip()] = v.strip()
+
+    esperadas = [
+        "GOOGLE_API_KEY",
+        "GEMINI_MODEL",
+        "GEMINI_EMBEDDING_MODEL",
+        "MCP_WEATHER_URL",
+        "MCP_WEATHER_BACKUP_URL",
+        "MCP_TIMEOUT_SECONDS",
+        "SLACK_WEBHOOK_URL",
+        "SLACK_BOT_TOKEN",
+        "SLACK_CHANNEL_ID",
+        "LANGSMITH_ENDPOINT",
+        "LANGSMITH_TRACING",
+        "LANGSMITH_API_KEY",
+        "LANGSMITH_PROJECT",
+        "GUARDRAILS_ACTIVOS",
+        "MAX_PASOS_GRAFO",
+        "HOST",
+        "PORT",
+    ]
+    assert list(pares.keys()) == esperadas
+    for secreta in ("GOOGLE_API_KEY", "SLACK_WEBHOOK_URL", "SLACK_BOT_TOKEN", "SLACK_CHANNEL_ID", "LANGSMITH_API_KEY"):
+        assert pares[secreta] == "", f"La variable secreta {secreta} no debe tener valor en .env.example"
+
+
+def test_cargar_settings_y_configurar_langsmith_endpoint(tmp_path, monkeypatch):
+    import os
+    from src.config import cargar_settings
+    from src.grafo.agente import _configurar_langsmith
+
+    for var in ("LANGSMITH_ENDPOINT", "LANGSMITH_TRACING", "LANGSMITH_API_KEY", "LANGSMITH_PROJECT"):
+        monkeypatch.delenv(var, raising=False)
+
+    env_aws = tmp_path / ".env.aws"
+    env_aws.write_text(
+        "LANGSMITH_ENDPOINT=https://aws.api.smith.langchain.com\n"
+        "LANGSMITH_TRACING=true\n"
+        "LANGSMITH_API_KEY=ls-prueba-123\n"
+        "LANGSMITH_PROJECT=proj-prueba\n",
+        encoding="utf-8",
+    )
+    settings_aws = cargar_settings(env_path=env_aws)
+    assert settings_aws.langsmith_endpoint == "https://aws.api.smith.langchain.com"
+    _configurar_langsmith(settings_aws)
+    assert os.environ["LANGSMITH_ENDPOINT"] == "https://aws.api.smith.langchain.com"
+    assert os.environ["LANGSMITH_API_KEY"] == "ls-prueba-123"
+    assert os.environ["LANGSMITH_TRACING"] == "true"
+    assert os.environ["LANGSMITH_PROJECT"] == "proj-prueba"
+
+    # Si LANGSMITH_ENDPOINT está vacío, debe caer al valor por defecto estándar
+    for var in ("LANGSMITH_ENDPOINT", "LANGSMITH_TRACING", "LANGSMITH_API_KEY", "LANGSMITH_PROJECT"):
+        monkeypatch.delenv(var, raising=False)
+    env_vacio = tmp_path / ".env.empty"
+    env_vacio.write_text("LANGSMITH_ENDPOINT=\n", encoding="utf-8")
+    settings_def = cargar_settings(env_path=env_vacio)
+    assert settings_def.langsmith_endpoint == "https://api.smith.langchain.com"

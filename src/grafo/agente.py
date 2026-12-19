@@ -39,10 +39,13 @@ logger = logging.getLogger(__name__)
 
 
 def _configurar_langsmith(settings: Settings) -> None:
-    if settings.langsmith_tracing and settings.langsmith_api_key:
-        os.environ["LANGSMITH_TRACING"] = "true"
+    if settings.langsmith_api_key:
         os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key
-        os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
+        if settings.langsmith_endpoint:
+            os.environ["LANGSMITH_ENDPOINT"] = settings.langsmith_endpoint
+        if settings.langsmith_tracing:
+            os.environ["LANGSMITH_TRACING"] = "true"
+            os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
 
 
 def _extraer_texto_mensaje(mensaje: Any) -> str:

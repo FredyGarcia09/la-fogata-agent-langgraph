@@ -24,6 +24,7 @@ class Settings:
     slack_webhook_url: str = ""
     slack_bot_token: str = ""
     slack_channel_id: str = ""
+    langsmith_endpoint: str = "https://api.smith.langchain.com"
     langsmith_tracing: bool = False
     langsmith_api_key: str = ""
     langsmith_project: str = "la-fogata-unidad4"
@@ -87,6 +88,10 @@ def cargar_settings(env_path: Path | None = None) -> Settings:
         slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", "").strip(),
         slack_bot_token=os.getenv("SLACK_BOT_TOKEN", "").strip(),
         slack_channel_id=os.getenv("SLACK_CHANNEL_ID", "").strip(),
+        langsmith_endpoint=(
+            os.getenv("LANGSMITH_ENDPOINT", "https://api.smith.langchain.com").strip()
+            or "https://api.smith.langchain.com"
+        ),
         langsmith_tracing=_a_bool(os.getenv("LANGSMITH_TRACING"), False),
         langsmith_api_key=os.getenv("LANGSMITH_API_KEY", "").strip(),
         langsmith_project=os.getenv("LANGSMITH_PROJECT", "la-fogata-unidad4").strip()
